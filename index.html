@@ -119,6 +119,9 @@ textarea{resize:vertical;min-height:65px}
 .mobile-tab-more{position:relative}
 .mobile-more-menu{display:none;position:fixed;bottom:60px;left:0;width:100%;width:100vw;box-sizing:border-box;background:var(--bg2);border-top:1px solid var(--border);padding:8px;z-index:998;flex-direction:column;gap:2px}
 .mobile-more-menu.open{display:flex}
+@media (max-height: 500px) {
+  .mobile-tabbar { display: none !important; }
+}
 .mobile-more-item{display:flex;align-items:center;gap:12px;padding:12px 16px;border-radius:var(--radius2);cursor:pointer;color:var(--text2);font-size:14px;border:none;background:none;width:100%;font-family:'DM Sans',sans-serif;text-align:left}
 .mobile-more-item:hover,.mobile-more-item:active{background:var(--bg3);color:var(--text)}
 .mobile-more-item i{font-size:18px;width:20px}
@@ -405,11 +408,15 @@ function driveListFile(name, cb) {
     headers: { Authorization: 'Bearer ' + _driveToken }
   }).then(function(r){
     if (r.status === 401) { _handleDriveAuth401(); cb(new Error('401'), null); return Promise.reject('401'); }
+    // 403 / 429 / 5xx must be an error — otherwise "no files" is read as "file missing"
+    // and sync creates a duplicate data file on Drive.
+    if (!r.ok) { cb(new Error('Drive HTTP ' + r.status), null); return Promise.reject('handled'); }
     return r.json();
   }).then(function(d){
     if (d && d.error && d.error.code === 401) { _handleDriveAuth401(); cb(new Error('401'), null); return; }
+    if (d && d.error) { cb(new Error(d.error.message || 'Drive error'), null); return; }
     cb(null, d.files && d.files.length ? d.files[0] : null);
-  }).catch(function(e){ if (e !== '401') cb(e, null); });
+  }).catch(function(e){ if (e !== '401' && e !== 'handled') cb(e, null); });
 }
 
 function driveReadFile(fileId, cb) {
@@ -418,11 +425,13 @@ function driveReadFile(fileId, cb) {
     headers: { Authorization: 'Bearer ' + _driveToken }
   }).then(function(r){
     if (r.status === 401) { _handleDriveAuth401(); cb(new Error('401'), null); return Promise.reject('401'); }
+    if (!r.ok) { cb(new Error('Drive HTTP ' + r.status), null); return Promise.reject('handled'); }
     return r.json();
   }).then(function(d){
     if (d && d.error && d.error.code === 401) { _handleDriveAuth401(); cb(new Error('401'), null); return; }
+    if (d && d.error) { cb(new Error(d.error.message || 'Drive error'), null); return; }
     cb(null, d);
-  }).catch(function(e){ if (e !== '401') cb(e, null); });
+  }).catch(function(e){ if (e !== '401' && e !== 'handled') cb(e, null); });
 }
 
 function driveWriteFile(name, fileId, data, cb) {
@@ -441,25 +450,258 @@ function driveWriteFile(name, fileId, data, cb) {
     body: fd
   }).then(function(r){
     if (r.status === 401) { _handleDriveAuth401(); cb(new Error('401'), null); return Promise.reject('401'); }
+    // A failed upload must not report success ("Synced ✓")
+    if (!r.ok) { cb(new Error('Drive HTTP ' + r.status), null); return Promise.reject('handled'); }
     return r.json();
   }).then(function(d){
     if (d && d.error && d.error.code === 401) { _handleDriveAuth401(); cb(new Error('401'), null); return; }
+    if (d && d.error) { cb(new Error(d.error.message || 'Drive error'), null); return; }
     cb(null, d);
-  }).catch(function(e){ if (e !== '401') cb(e, null); });
+  }).catch(function(e){ if (e !== '401' && e !== 'handled') cb(e, null); });
 }
 
 // ── DESKTOP sync flow: push full data, pull mobile queue and merge ─────────────
+// ── Global merge helper ──────────────────────────────────────────────────────
+function mergeById(localArr, driveArr) {
+  var merged = (localArr||[]).slice();
+  (driveArr||[]).forEach(function(driveItem) {
+    var localIdx = merged.findIndex(function(x){ return x.id===driveItem.id; });
+    if (localIdx === -1) {
+      merged.push(driveItem);
+    } else {
+      var localTs = merged[localIdx].lastModified || 0;
+      var driveTs = driveItem.lastModified || 0;
+      if (driveTs > localTs) merged[localIdx] = driveItem;
+    }
+  });
+  // Drop anything deleted on either device (see tombstones below)
+  return merged.filter(_alive);
+}
+
+// ── Deletion tombstones ──────────────────────────────────────────────────────
+// DB.tombstones = { recordId: deletedAtMs }. A merge is a union of both sides, so
+// without these a record deleted on one device is re-added from the other
+// device's copy on the next sync. A record survives only if it was edited
+// AFTER the deletion (its lastModified is newer than the tombstone).
+function markDeleted(ids) {
+  if (!DB.tombstones) DB.tombstones = {};
+  var ts = Date.now();
+  [].concat(ids).forEach(function(id){ if (id) DB.tombstones[id] = ts; });
+}
+function mergeTombstones(remote) {
+  if (!DB.tombstones) DB.tombstones = {};
+  Object.keys(remote || {}).forEach(function(id){
+    if ((remote[id] || 0) > (DB.tombstones[id] || 0)) DB.tombstones[id] = remote[id];
+  });
+}
+function _alive(rec) {
+  var t = DB.tombstones && DB.tombstones[rec.id];
+  return !t || (rec.lastModified || 0) > t;
+}
+
+// ── Mobile PI queue helpers (shared by desktop and mobile sync) ──────────────
+// Adds an incoming PI to `list`. Same id → newer lastModified wins. New id whose
+// number already exists (two devices both issued "PI…5") → renumber to the next
+// free number. Returns true only if a new PI was added.
+function _mergeIncomingPI(list, pi) {
+  if (!pi || !pi.id || !_alive(pi)) return false;
+  var idx = list.findIndex(function(x){ return x.id === pi.id; });
+  if (idx !== -1) {
+    if ((pi.lastModified||0) > (list[idx].lastModified||0)) list[idx] = pi;
+    return false;
+  }
+  if (list.some(function(x){ return x.number === pi.number; })) {
+    var prefix = _numPrefix('pi'), maxN = 0;
+    list.forEach(function(x){
+      var n = _extractSuffix(x.number, prefix);
+      if (n !== null && n > maxN) maxN = n;
+    });
+    pi = Object.assign({}, pi, { number: prefix + String(maxN + 1), lastModified: Date.now() });
+  }
+  list.push(pi);
+  return true;
+}
+// Reads the Drive queue file and merges its PIs into DB.proformaInvoices.
+// cb(addedCount, consumed) where consumed = { piId: lastModifiedThatWasMerged }.
+// Never fails the sync: any Drive error → cb(0, {}).
+function _consumeMobileQueue(cb) {
+  driveListFile(GDRIVE_QUEUE_FILENAME, function(err, qfile) {
+    if (err || !qfile) { cb(0, {}); return; }
+    driveReadFile(qfile.id, function(err2, queue) {
+      if (err2 || !Array.isArray(queue) || !queue.length) { cb(0, {}); return; }
+      if (!DB.proformaInvoices) DB.proformaInvoices = [];
+      var added = 0, consumed = {};
+      queue.forEach(function(pi) {
+        if (!pi || !pi.id) return;
+        consumed[pi.id] = Math.max(consumed[pi.id] || 0, pi.lastModified || 0);
+        if (_mergeIncomingPI(DB.proformaInvoices, pi)) added++;
+      });
+      cb(added, consumed);
+    });
+  });
+}
+// Removes already-merged PIs from the Drive queue file. Re-reads it first so a PI the
+// phone appended in the meantime is kept, and keeps an entry whose lastModified is newer
+// than the version we merged (the phone edited that PI again). Call only after the data
+// push succeeded. `consumed` is { piId: lastModified } as built by _consumeMobileQueue.
+function _drainMobileQueue(consumed) {
+  if (!consumed || !Object.keys(consumed).length) return;
+  driveListFile(GDRIVE_QUEUE_FILENAME, function(err, qfile) {
+    if (err || !qfile) return;
+    driveReadFile(qfile.id, function(err2, queue) {
+      if (err2 || !Array.isArray(queue)) return;
+      var rest = queue.filter(function(pi){
+        if (!pi) return false;
+        if (!(pi.id in consumed)) return true;                 // not ours — keep
+        return (pi.lastModified || 0) > consumed[pi.id];        // newer edit — keep
+      });
+      if (rest.length === queue.length) return;
+      driveWriteFile(GDRIVE_QUEUE_FILENAME, qfile.id, rest, function(){});
+    });
+  });
+}
+// ── Global stock & balance rebuilder ─────────────────────────────────────────
+function computePartyBalance(p) {
+  var bal = p.openingBalance || 0;
+  var pName = p.name;
+  DB.salesInvoices.forEach(function(i){ if (sameText(i.party, pName)) bal += (i.total||0); });
+  DB.purchaseBills.forEach(function(i){ if (sameText(i.party, pName)) bal -= (i.total||0); });
+  (DB.payments||[]).forEach(function(pay){
+    if (sameText(pay.party, pName)) {
+      if (pay.type === 'received') bal -= (pay.amount||0);
+      else bal += (pay.amount||0);
+    }
+  });
+  return bal;
+}
+function rebuildLedgersAndStock() {
+  // 1. Party balances & opening net (for Opening Balance Equity offset)
+  var openNet = 0;
+  DB.parties.forEach(function(p) {
+    p.balance = computePartyBalance(p);
+    openNet += (p.openingBalance || 0); // positive = customer owes us (AR/asset) → debit side
+  });
+
+  // 2. Item quantities & WAC (Chronological Playback)
+  // Seed every item from its immutable opening values, then replay all transactions in date order.
+  // This is the single source of truth — no trigger function should mutate qty or costPrice.
+  DB.items.forEach(function(it) {
+    if (it.openingCost == null) it.openingCost = it.costPrice || 0;
+    it.qty = it.openingQty || 0;
+    it.costPrice = it.openingCost;
+  });
+
+  var ev = [];
+  DB.purchaseBills.forEach(function(d){ ev.push({ d: d.date || '', t: 0, doc: d, inward: true }); });
+  DB.salesInvoices.forEach(function(d){ ev.push({ d: d.date || '', t: 1, doc: d, inward: false }); });
+  // Sort by date; purchases before sales on the same day so WAC is updated before stock leaves
+  ev.sort(function(a, b){ return a.d < b.d ? -1 : a.d > b.d ? 1 : a.t - b.t; });
+
+  ev.forEach(function(e) {
+    (e.doc.lines || []).forEach(function(l) {
+      var it = findItemByName(l.item); if (!it) return;
+      var q = l.qty || 0;
+      if (e.inward) {
+        var costVal = q * (l.price || 0);
+        var base = Math.max(0, it.qty || 0);
+        if (q > 0 && base + q > 0) {
+          it.costPrice = Math.round(((base * (it.costPrice || 0)) + costVal) / (base + q) * 100) / 100;
+        }
+        it.qty = (it.qty || 0) + q;
+      } else {
+        it.qty = (it.qty || 0) - q;
+      }
+    });
+  });
+
+  // 3. Sync system COA accounts so P&L / TB / BS reflect real transactions
+  if (!DB.accounts) return;
+  var sysSales = 0, sysPurch = 0, sysRec = 0, sysPay = 0, sysCash = 0, sysBank = 0;
+  DB.salesInvoices.forEach(function(i){ sysSales += (i.total||0); });
+  DB.purchaseBills.forEach(function(i){ sysPurch += (i.total||0); });
+  DB.parties.forEach(function(p){ if ((p.balance||0) > 0) sysRec += p.balance; else sysPay += Math.abs(p.balance||0); });
+  (DB.payments||[]).forEach(function(p){
+    var sign = p.type === 'received' ? 1 : -1;
+    if (p.mode === 'Cash') sysCash += sign * (p.amount||0);
+    else sysBank += sign * (p.amount||0);
+  });
+  // 3b. Layer in manual journal entries so adjustments/depreciation/write-offs aren't erased
+  (DB.journalEntries||[]).forEach(function(je){
+    (je.lines||[]).forEach(function(l){
+      var acc = DB.accounts.find(function(a){ return a.id===l.account || sameText(a.name, l.account); });
+      if (!acc) return;
+      var isDebitNormal = (acc.type==='Asset' || acc.type==='Expense');
+      if (isDebitNormal) {
+        acc._jeAdj = (acc._jeAdj||0) + (l.debit||0) - (l.credit||0);
+      } else {
+        acc._jeAdj = (acc._jeAdj||0) + (l.credit||0) - (l.debit||0);
+      }
+    });
+  });
+
+  var accts2 = DB.accounts;
+  var find = function(n){ return accts2.find(function(a){ return a.name===n; }); };
+  // System accounts: add openingBalance so a user-entered starting position is honoured.
+  // Sales Revenue is credit-normal (Income) → its opening subtracts from openNet.
+  // Purchase is debit-normal (Expense) → its opening adds to openNet.
+  // Cash and Bank are Assets → their openings add to openNet.
+  // Math.max removed: overdrafts (negative Bank) are valid and must not be zeroed out.
+  var aSale = find('Sales Revenue');
+  if (aSale) { aSale.balance = (aSale.openingBalance||0) + sysSales + (aSale._jeAdj||0); openNet -= (aSale.openingBalance||0); }
+  var aPur  = find('Purchase');
+  if (aPur)  { aPur.balance  = (aPur.openingBalance||0)  + sysPurch + (aPur._jeAdj||0);  openNet += (aPur.openingBalance||0); }
+  var aRec  = find('Accounts Receivable'); if (aRec) aRec.balance = sysRec + (aRec._jeAdj||0);
+  var aPay  = find('Accounts Payable');    if (aPay) aPay.balance = sysPay + (aPay._jeAdj||0);
+  var aCash = find('Cash');
+  if (aCash) { aCash.balance = (aCash.openingBalance||0) + sysCash + (aCash._jeAdj||0); openNet += (aCash.openingBalance||0); }
+  var aBank = find('Bank');
+  if (aBank) { aBank.balance = (aBank.openingBalance||0) + sysBank + (aBank._jeAdj||0); openNet += (aBank.openingBalance||0); }
+  // Apply JE adjustments to all other non-system accounts.
+  // Reset to 0 first — _jeAdj is the full historical sum from scratch,
+  // so adding to existing balance would compound on every rebuild.
+  var sysNames = {'Sales Revenue':1,'Purchase':1,'Accounts Receivable':1,'Accounts Payable':1,'Cash':1,'Bank':1};
+  accts2.forEach(function(a){
+    if (!sysNames[a.name]) {
+      a.balance = (a.openingBalance || 0) + (a._jeAdj || 0);
+      // Accumulate each non-system account's opening into the equity offset.
+      // Asset/Expense openings are debit-normal (positive openNet = more debits than credits).
+      // Liability/Equity openings are credit-normal (they self-offset, subtract from openNet).
+      if (a.name !== 'Opening Balance Equity' && a.openingBalance) {
+        openNet += (a.type === 'Asset' || a.type === 'Expense') ? a.openingBalance : -a.openingBalance;
+      }
+    }
+  });
+
+  // Ensure the Opening Balance Equity account exists and holds the exact offset
+  // so that Trial Balance and Balance Sheet always balance.
+  var aEq = find('Opening Balance Equity');
+  if (!aEq) {
+    aEq = { id: 'sys-obe', name: 'Opening Balance Equity', type: 'Equity', group: 'Equity', balance: 0, openingBalance: 0, system: true };
+    DB.accounts.push(aEq);
+  }
+  aEq.balance = openNet + (aEq._jeAdj || 0);
+
+  // _jeAdj is scratch space for this rebuild only. Clear it last, after every
+  // account (including Opening Balance Equity above) has consumed its value,
+  // so it never persists into localStorage or compounds on the next rebuild.
+  DB.accounts.forEach(function(a){ delete a._jeAdj; });
+}
+
 function _desktopSyncFlow() {
   // Correct order: PULL from Drive first → merge → PUSH merged result back
   setSyncStatus('Pulling from Drive...');
   driveListFile(GDRIVE_DATA_FILENAME, function(err, file) {
     if (err) { toast('Drive connection failed', 'error'); setSyncStatus('Sync failed'); return; }
 
-    function _pushAndFinish() {
+    function _pushAndFinish(consumedQueueIds) {
       setSyncStatus('Pushing to Drive...');
       driveListFile(GDRIVE_DATA_FILENAME, function(e2, f2) {
+        if (e2) { toast('Drive push failed', 'error'); setSyncStatus('Sync failed'); return; } // else we'd POST a duplicate file
         driveWriteFile(GDRIVE_DATA_FILENAME, f2 ? f2.id : null, DB, function(e3) {
           if (e3) { toast('Drive push failed', 'error'); setSyncStatus('Sync failed'); return; }
+          // Only now that the merged PIs are safely in the data file is it safe
+          // to remove them from the mobile queue file.
+          _drainMobileQueue(consumedQueueIds);
           saveDB();
           var ts = new Date().toLocaleString();
           setSyncStatus('Synced \u2713 ' + new Date().toLocaleTimeString());
@@ -470,16 +712,21 @@ function _desktopSyncFlow() {
     }
 
     if (!file) {
-      // No Drive file yet — just push local data
+      // No Drive file yet — just push local data (plus anything waiting in the mobile queue)
       toast('No Drive data found — pushing local data');
-      _pushAndFinish();
+      _consumeMobileQueue(function(addedQ, qIds) {
+        if (addedQ) rebuildLedgersAndStock();
+        _pushAndFinish(qIds);
+      });
       return;
     }
 
     driveReadFile(file.id, function(err2, driveDB) {
       if (err2 || !driveDB) {
-        toast('Failed to read Drive data — pushing local data');
-        _pushAndFinish();
+        // Do NOT push local data here: if the read merely failed (network, quota),
+        // pushing would overwrite a newer Drive copy we never saw.
+        toast('Failed to read Drive data — sync cancelled, nothing was overwritten', 'error');
+        setSyncStatus('Sync failed');
         return;
       }
 
@@ -487,36 +734,32 @@ function _desktopSyncFlow() {
       var localArr_sales = DB.salesInvoices.slice();
       var localArr_pis = DB.proformaInvoices.slice();
 
-      // Merge using lastModified timestamps — newer version always wins
-      function mergeById(localArr, driveArr) {
-        var merged = localArr.slice();
-        driveArr.forEach(function(driveItem) {
-          var localIdx = merged.findIndex(function(x){ return x.id===driveItem.id; });
-          if (localIdx === -1) {
-            merged.push(driveItem);
-          } else {
-            var localTs = merged[localIdx].lastModified || 0;
-            var driveTs = driveItem.lastModified || 0;
-            if (driveTs > localTs) merged[localIdx] = driveItem;
-          }
-        });
-        return merged;
-      }
+      // Tombstones first, so mergeById drops records deleted on either device
+      mergeTombstones(driveDB.tombstones);
 
       DB.salesInvoices = mergeById(DB.salesInvoices, driveDB.salesInvoices||[]);
       DB.purchaseBills = mergeById(DB.purchaseBills, driveDB.purchaseBills||[]);
       DB.proformaInvoices = mergeById(DB.proformaInvoices, driveDB.proformaInvoices||[]);
       DB.payments = mergeById(DB.payments||[], driveDB.payments||[]);
+      DB.parties = mergeById(DB.parties||[], driveDB.parties||[]);
+      DB.items = mergeById(DB.items||[], driveDB.items||[]);
+      DB.accounts = mergeById(DB.accounts||[], driveDB.accounts||[]);
+      DB.journalEntries = mergeById(DB.journalEntries||[], driveDB.journalEntries||[]);
 
-      var newSales = DB.salesInvoices.length - localArr_sales.length;
-      var newPIs = DB.proformaInvoices.length - localArr_pis.length;
+      // Pull PIs the phone pushed to the Drive queue file
+      _consumeMobileQueue(function(addedQ, qIds) {
+        rebuildLedgersAndStock();
 
-      var summary = [];
-      if (newSales > 0) summary.push(newSales + ' new invoice(s)');
-      if (newPIs > 0) summary.push(newPIs + ' new PI(s)');
-      toast(summary.length ? 'Merged: ' + summary.join(', ') : 'Data synced to Drive.');
+        var newSales = DB.salesInvoices.length - localArr_sales.length;
+        var newPIs = DB.proformaInvoices.length - localArr_pis.length;
 
-      _pushAndFinish();
+        var summary = [];
+        if (newSales > 0) summary.push(newSales + ' new invoice(s)');
+        if (newPIs > 0) summary.push(newPIs + ' new PI(s)' + (addedQ ? ' (' + addedQ + ' from mobile queue)' : ''));
+        toast(summary.length ? 'Merged: ' + summary.join(', ') : 'Data synced to Drive.');
+
+        _pushAndFinish(qIds);
+      });
     });
   });
 }
@@ -545,45 +788,49 @@ function _mobileSyncFlow() {
         localPIStatuses[pi.id] = { status: pi.status, convertedInvoiceId: pi.convertedInvoiceId, convertedInvoiceNumber: pi.convertedInvoiceNumber };
       });
 
-      DB = driveDB;
-      if (!DB.proformaInvoices) DB.proformaInvoices = [];
+      // Merge Drive onto local (don't wipe local parties/items)
       if (!DB.counters) DB.counters = {};
-      if (!DB.counters.proforma) DB.counters.proforma = 1;
+      if (!DB.counters.proforma) DB.counters.proforma = driveDB.counters&&driveDB.counters.proforma ? driveDB.counters.proforma : 1;
+      DB.settings = driveDB.settings || DB.settings;
 
-      // Same merge logic as desktop — newer lastModified wins
-      function mergeById(localArr, driveArr) {
-        var merged = localArr.slice();
-        driveArr.forEach(function(driveItem) {
-          var localIdx = merged.findIndex(function(x){ return x.id===driveItem.id; });
-          if (localIdx === -1) {
-            merged.push(driveItem);
-          } else {
-            var localTs = merged[localIdx].lastModified || 0;
-            var driveTs = driveItem.lastModified || 0;
-            if (driveTs > localTs) merged[localIdx] = driveItem;
-          }
-        });
-        return merged;
-      }
+      // Uses the global tombstone-aware mergeById (newer lastModified wins, deletions stick).
+      // Tombstones must be merged first so deleted records are filtered out below.
+      mergeTombstones(driveDB.tombstones);
 
       // Start with Drive as base, then merge local on top
       // Local changes have fresh lastModified so they win over Drive's older versions
       var mergedSales = mergeById(driveDB.salesInvoices||[], localSalesInvoices);
-      var mergedPIs = mergeById(driveDB.proformaInvoices||[], DB.proformaInvoices||[]);
+      // PIs are NOT merged with mergeById: it matches by id only, so two different PIs
+      // that both got the same number offline would both survive with a duplicate number.
+      // Start from Drive's PIs and fold local ones in through _mergeIncomingPI, which
+      // matches by id (newer wins) and renumbers a new PI whose number is already taken.
+      var mergedPIs = (driveDB.proformaInvoices||[]).filter(_alive);
+      var drivePIIds = {};
+      mergedPIs.forEach(function(p){ drivePIIds[p.id] = true; });
+      (DB.proformaInvoices||[]).forEach(function(pi){ _mergeIncomingPI(mergedPIs, pi); });
       var mergedPurchases = mergeById(driveDB.purchaseBills||[], DB.purchaseBills||[]);
       var mergedPayments = mergeById(driveDB.payments||[], DB.payments||[]);
 
       // Also merge PI queue (new PIs created on mobile)
+      // Use id — not number — to detect true duplicates.
+      // If the same id already exists (desktop made one too), lastModified wins.
+      // If only the number collides (two devices both generated "PI-5"), assign
+      // the mobile PI a new number that doesn't exist in the merged set.
       var addedPIs = 0;
       localPIs.forEach(function(pi) {
-        var dupe = mergedPIs.find(function(x){ return x.number===pi.number; });
-        if (!dupe) { mergedPIs.push(pi); addedPIs++; }
+        _mergeIncomingPI(mergedPIs, pi); // no-op if already folded in above
+        if (!drivePIIds[pi.id]) addedPIs++; // count PIs Drive didn't have yet
       });
 
       DB.salesInvoices = mergedSales;
       DB.proformaInvoices = mergedPIs;
       DB.purchaseBills = mergedPurchases;
       DB.payments = mergedPayments;
+      DB.parties = mergeById(DB.parties||[], driveDB.parties||[]);
+      DB.items = mergeById(DB.items||[], driveDB.items||[]);
+      DB.accounts = mergeById(DB.accounts||[], driveDB.accounts||[]);
+      DB.journalEntries = mergeById(DB.journalEntries||[], driveDB.journalEntries||[]);
+      rebuildLedgersAndStock();
       var addedSales = mergedSales.length - (driveDB.salesInvoices||[]).length;
 
       try { localStorage.setItem(DB_KEY, JSON.stringify(DB)); } catch(e){}
@@ -591,8 +838,14 @@ function _mobileSyncFlow() {
       // Push merged DB to Drive
       setSyncStatus('Pushing to Drive...');
       driveListFile(GDRIVE_DATA_FILENAME, function(e3, f3) {
+        if (e3) { toast('Push to Drive failed', 'error'); setSyncStatus('Sync failed'); return; } // else we'd POST a duplicate file
         driveWriteFile(GDRIVE_DATA_FILENAME, f3 ? f3.id : null, DB, function(e4) {
           if (e4) { toast('Push to Drive failed', 'error'); setSyncStatus('Sync failed'); return; }
+          // These PIs are now inside the pushed data file — remove them from the
+          // Drive queue file too so it doesn't grow forever or re-import later.
+          var drainMap = {};
+          localPIs.forEach(function(p){ drainMap[p.id] = Math.max(drainMap[p.id] || 0, p.lastModified || 0); });
+          _drainMobileQueue(drainMap);
           // Clear PI queue
           _mobileQueue = [];
           try { localStorage.setItem('arihant_mobile_queue', JSON.stringify([])); } catch(e){}
@@ -611,21 +864,31 @@ function _mobileSyncFlow() {
 }
 
 
-// Auto-push PI queue to Drive when on mobile and online
+// Auto-push PI queue to Drive when on mobile and online.
+// IMPORTANT: only attempt Drive I/O when we have a confirmed valid token.
+// If the token is absent or expired, queue silently — never trigger an OAuth
+// redirect mid-save (that would navigate the user away and lose their work).
 function mobilePushPI(pi) {
   _mobileQueue.push(pi);
   try { localStorage.setItem('arihant_mobile_queue', JSON.stringify(_mobileQueue)); } catch(e){}
-  if (checkInternet() && _driveToken) {
-    driveListFile(GDRIVE_QUEUE_FILENAME, function(err, qfile) {
-      driveReadFile(qfile ? qfile.id : null, function(err2, existing) {
-        var existingQueue = (existing && Array.isArray(existing)) ? existing : [];
-        var merged = existingQueue.concat([pi]);
-        driveWriteFile(GDRIVE_QUEUE_FILENAME, qfile ? qfile.id : null, merged, function() {
-          setSyncStatus('PI saved & pushed to Drive ✓');
-        });
+  if (!checkInternet()) { setSyncStatus('PI queued — no internet'); return; }
+  // Validate token before touching Drive
+  if (!_driveToken && !_loadStoredToken()) {
+    setSyncStatus('PI queued — sign in to Drive to push');
+    return;
+  }
+  driveListFile(GDRIVE_QUEUE_FILENAME, function(err, qfile) {
+    if (err) { setSyncStatus('PI queued — Drive push failed, will retry on next sync'); return; }
+    driveReadFile(qfile ? qfile.id : null, function(err2, existing) {
+      if (err2) { setSyncStatus('PI queued — Drive push failed, will retry on next sync'); return; }
+      var existingQueue = (existing && Array.isArray(existing)) ? existing : [];
+      var merged = existingQueue.concat([pi]);
+      driveWriteFile(GDRIVE_QUEUE_FILENAME, qfile ? qfile.id : null, merged, function(err3) {
+        if (err3) { setSyncStatus('PI queued — Drive push failed, will retry on next sync'); return; }
+        setSyncStatus('PI saved & pushed to Drive ✓');
       });
     });
-  }
+  });
 }
 
 function setSyncStatus(msg) {
@@ -644,9 +907,14 @@ function dataSizeKB() {
 
 function loadDB() {
   try {
-    var db = JSON.parse(localStorage.getItem(DB_KEY)) || defaultDB();
+    // Migrate from older key names
+    var raw = localStorage.getItem(DB_KEY) ||
+              localStorage.getItem('arihant_db_v2') ||
+              localStorage.getItem('arihantbooks_db');
+    var db = JSON.parse(raw) || defaultDB();
     // Patch older data files that predate the Proforma Invoice feature
     if (!db.proformaInvoices) db.proformaInvoices = [];
+    if (!db.tombstones) db.tombstones = {};
     if (!db.counters) db.counters = {};
     if (!db.counters.proforma) db.counters.proforma = 1;
     // One-time migration: update to the full shop address if still on the old short version
@@ -673,6 +941,7 @@ function defaultDB() {
       {id:'a10',name:'Misc Income',type:'Income',group:'Revenue',balance:0}
     ],
     parties: [], items: [], salesInvoices: [], purchaseBills: [], journalEntries: [], proformaInvoices: [],
+    tombstones: {},
     counters: { sales: 1, purchase: 1, journal: 1, proforma: 1 }
   };
 }
@@ -697,7 +966,13 @@ function fmtDateDMY(d) {
   var p = d.split('-');
   return p[2] + '-' + p[1] + '-' + p[0];
 }
-function today() { return new Date().toISOString().split('T')[0]; }
+// Local calendar date (YYYY-MM-DD). toISOString() is UTC, which in IST is still
+// "yesterday" between 12:00 AM and 5:30 AM.
+function _localISO(d) {
+  var m = d.getMonth() + 1, day = d.getDate();
+  return d.getFullYear() + '-' + (m < 10 ? '0' : '') + m + '-' + (day < 10 ? '0' : '') + day;
+}
+function today() { return _localISO(new Date()); }
 // Formats a comma-separated address into readable multi-line HTML for invoices.
 // Splits roughly in half by comma count so it reads naturally on two lines
 // instead of one long unbroken string.
@@ -717,6 +992,7 @@ function esc(s) { return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt
 // stored casing is always preserved and displayed — typing in caps never creates
 // a duplicate item/party.
 function sameText(a, b) { return String(a||'').trim().toLowerCase() === String(b||'').trim().toLowerCase(); }
+function _pkey(name) { return String(name||'').trim().toLowerCase(); } // same normalisation as sameText, for use as a map key
 function findItemByName(name) { return DB.items.find(function(i){ return sameText(i.name, name); }); }
 function findPartyByName(name) { return DB.parties.find(function(p){ return sameText(p.name, name); }); }
 function toast(msg, type) {
@@ -914,7 +1190,8 @@ function saveNumberSeries() {
 }
 
 function renderDashboard() {
-  var inv = DB.salesInvoices, pur = DB.purchaseBills;
+  var inv = DB.salesInvoices.filter(function(x){ return !x._seriesMarker; });
+  var pur = DB.purchaseBills.filter(function(x){ return !x._seriesMarker; });
   var tSales = inv.reduce(function(s,i){ return s + (i.total||0); }, 0);
   var tPurch = pur.reduce(function(s,i){ return s + (i.total||0); }, 0);
   var receivable = inv.filter(function(i){ return i.status==='Unpaid'; }).reduce(function(s,i){ return s+(i.total||0); }, 0);
@@ -1026,7 +1303,7 @@ function openPartyForm(id) {
     '</select></div>' +
     '<div class="fg"><label>Phone</label><input id="p-phone" value="' + esc(p.phone||'') + '" placeholder="Mobile number"></div>' +
     '<div class="fg"><label>Email</label><input id="p-email" value="' + esc(p.email||'') + '" placeholder="Email"></div>' +
-    '<div class="fg"><label>Opening Balance (\u20B9)</label><input id="p-bal" type="number" value="' + (p.balance||0) + '"></div>' +
+    '<div class="fg"><label>Opening Balance (\u20B9)</label><input id="p-bal" type="number" value="' + (p.openingBalance||0) + '"></div>' +
     '<div class="fg full"><label>Address</label><textarea id="p-addr">' + esc(p.address||'') + '</textarea></div>' +
     '</div>',
     '<button class="btn btn-ghost" onclick="closeModal()">Cancel</button>' +
@@ -1036,12 +1313,14 @@ function openPartyForm(id) {
 function saveParty(id) {
   var name = document.getElementById('p-name').value.trim();
   if (!name) { toast('Name is required', 'error'); return; }
+  var dupParty = DB.parties.find(function(x){ return sameText(x.name, name) && x.id !== (id||''); });
+  if (dupParty) { toast('A party with this name already exists', 'error'); return; }
   var p = {
     id: id || uid(), name: name,
     type: document.getElementById('p-type').value,
     phone: document.getElementById('p-phone').value,
     email: document.getElementById('p-email').value,
-    balance: parseFloat(document.getElementById('p-bal').value) || 0,
+    openingBalance: parseFloat(document.getElementById('p-bal').value) || 0,
     address: document.getElementById('p-addr').value,
     lastModified: Date.now()
   };
@@ -1052,19 +1331,22 @@ function saveParty(id) {
     // If the name changed, cascade the rename across every linked record
     // so historical invoices, bills, and payments keep matching this party.
     if (oldName !== name) {
-      DB.salesInvoices.forEach(function(inv){ if (sameText(inv.party, oldName)) inv.party = name; });
-      DB.purchaseBills.forEach(function(inv){ if (sameText(inv.party, oldName)) inv.party = name; });
-      (DB.payments||[]).forEach(function(pay){ if (sameText(pay.party, oldName)) pay.party = name; });
+      var _ts = Date.now();
+      DB.salesInvoices.forEach(function(inv){ if (sameText(inv.party, oldName)) { inv.party = name; inv.lastModified = _ts; } });
+      DB.purchaseBills.forEach(function(inv){ if (sameText(inv.party, oldName)) { inv.party = name; inv.lastModified = _ts; } });
+      (DB.payments||[]).forEach(function(pay){ if (sameText(pay.party, oldName)) { pay.party = name; pay.lastModified = _ts; } });
+      (DB.proformaInvoices||[]).forEach(function(pi){ if (sameText(pi.party, oldName)) { pi.party = name; pi.lastModified = _ts; } });
       toast('Party renamed — ' + (DB.salesInvoices.filter(function(i){return i.party===name;}).length + DB.purchaseBills.filter(function(i){return i.party===name;}).length) + ' linked records updated');
     }
   }
   else { DB.parties.push(p); }
-  saveDB(); closeModal(); if (id ? false : true) toast('Party saved'); renderParties();
+  rebuildLedgersAndStock();
+  saveDB(); closeModal(); if (!id) toast('Party saved'); renderParties();
 }
 function viewPartyLedger(id) {
   go('reports');
   setTimeout(function() {
-    var tabs = document.querySelectorAll('.tab-btn');
+    var tabs = document.querySelectorAll('.tab');
     tabs.forEach(function(t){ if (t.textContent.trim()==='Party Ledger') t.click(); });
     setTimeout(function() {
       var sel = document.getElementById('ledger-sel');
@@ -1073,8 +1355,18 @@ function viewPartyLedger(id) {
   }, 80);
 }
 function deleteParty(id) {
-  if (!confirm('Delete this party?')) return;
+  var p = DB.parties.find(function(x){ return x.id===id; });
+  if (!p) return;
+  var name = p.name;
+  var usedIn = DB.salesInvoices.some(function(i){ return sameText(i.party, name); }) ||
+               DB.purchaseBills.some(function(i){ return sameText(i.party, name); }) ||
+               (DB.payments||[]).some(function(i){ return sameText(i.party, name); }) ||
+               (DB.proformaInvoices||[]).some(function(i){ return sameText(i.party, name); });
+  if (usedIn) { toast('Cannot delete — party has existing transactions', 'error'); return; }
+  if (!confirm('Delete ' + name + '?')) return;
   DB.parties = DB.parties.filter(function(x){ return x.id !== id; });
+  markDeleted(id);
+  rebuildLedgersAndStock();
   saveDB(); toast('Deleted'); renderParties();
 }
 
@@ -1120,7 +1412,6 @@ function renderInventory() {
       html += '<td class="mono">' + fmt(i.costPrice||0) + '</td>';
       html += '<td class="mono">' + fmt(i.salePrice||0) + '</td>';
       html += '<td class="mono">' + fmt(i.qty*(i.costPrice||0)) + '</td>';
-      html += '<td onclick="viewItemDetail(\'' + i.id + '\')" style="cursor:pointer;color:var(--accent);font-size:12px"><i class="ti ti-chart-bar"></i></td>';
       html += '<td style="display:flex;gap:4px"><button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();viewItemDetail(\'' + i.id + '\')"><i class="ti ti-eye"></i></button>' +
              '<button class="btn btn-ghost btn-sm" onclick="event.stopPropagation();openItemForm(\'' + i.id + '\')"><i class="ti ti-edit"></i></button>' +
              '<button class="btn btn-danger btn-sm" onclick="deleteItem(\'' + i.id + '\')"><i class="ti ti-trash"></i></button></td>';
@@ -1169,10 +1460,18 @@ function filterInventory() {
 function viewItemDetail(id) {
   var it = DB.items.find(function(x){ return x.id===id; });
   if (!it) return;
-  var sales = DB.salesInvoices.filter(function(inv){ return inv.lines && inv.lines.some(function(l){ return l.item===it.name; }); });
-  var purchases = DB.purchaseBills.filter(function(inv){ return inv.lines && inv.lines.some(function(l){ return l.item===it.name; }); });
-  var totalSold = sales.reduce(function(s,inv){ var l=inv.lines.find(function(l){ return l.item===it.name; }); return s+(l?l.qty:0); }, 0);
-  var totalBought = purchases.reduce(function(s,inv){ var l=inv.lines.find(function(l){ return l.item===it.name; }); return s+(l?l.qty:0); }, 0);
+  // Case-insensitive (same rule as rebuildLedgersAndStock) and summed over ALL matching
+  // lines of an invoice — the same item can appear on more than one line.
+  var _agg = function(inv) {
+    var ls = (inv.lines||[]).filter(function(l){ return sameText(l.item, it.name); });
+    var q = ls.reduce(function(s,l){ return s + (l.qty||0); }, 0);
+    var amt = ls.reduce(function(s,l){ return s + (l.amount != null ? l.amount : (l.qty||0)*(l.price||0)); }, 0);
+    return { found: ls.length > 0, qty: q, price: q ? amt / q : 0 };
+  };
+  var sales = DB.salesInvoices.filter(function(inv){ return _agg(inv).found; });
+  var purchases = DB.purchaseBills.filter(function(inv){ return _agg(inv).found; });
+  var totalSold = sales.reduce(function(s,inv){ return s + _agg(inv).qty; }, 0);
+  var totalBought = purchases.reduce(function(s,inv){ return s + _agg(inv).qty; }, 0);
 
   var html =
     '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:18px">' +
@@ -1186,7 +1485,7 @@ function viewItemDetail(id) {
     (purchases.length ?
       '<div style="overflow-x:auto"><table style="min-width:520px"><thead><tr><th>Bill No.</th><th>Date</th><th>Supplier</th><th style="text-align:right">Qty</th><th style="text-align:right">Rate</th><th></th></tr></thead><tbody>' +
       purchases.map(function(inv){
-        var l = inv.lines.find(function(l){ return l.item===it.name; });
+        var l = _agg(inv);
         return '<tr><td class="mono">' + esc(inv.number) + '</td><td>' + fmtDateDMY(inv.date) + '</td><td>' + esc(inv.party) + '</td>' +
           '<td class="mono" style="text-align:right">' + (l?l.qty:0) + '</td>' +
           '<td class="mono" style="text-align:right">' + fmt(l?l.price:0) + '</td>' +
@@ -1199,7 +1498,7 @@ function viewItemDetail(id) {
     (sales.length ?
       '<div style="overflow-x:auto"><table style="min-width:520px"><thead><tr><th>Inv. No.</th><th>Date</th><th>Customer</th><th style="text-align:right">Qty</th><th style="text-align:right">Rate</th><th></th></tr></thead><tbody>' +
       sales.map(function(inv){
-        var l = inv.lines.find(function(l){ return l.item===it.name; });
+        var l = _agg(inv);
         return '<tr><td class="mono">' + esc(inv.number) + '</td><td>' + fmtDateDMY(inv.date) + '</td><td>' + esc(inv.party) + '</td>' +
           '<td class="mono" style="text-align:right">' + (l?l.qty:0) + '</td>' +
           '<td class="mono" style="text-align:right">' + fmt(l?l.price:0) + '</td>' +
@@ -1225,9 +1524,11 @@ function openItemForm(id) {
     '<div class="fg"><label>Item Code / SKU</label><input id="it-code" value="' + esc(it.code||'') + '" placeholder="Optional"></div>' +
     '<div class="fg"><label>Category</label><input id="it-cat" value="' + esc(it.category||'') + '" placeholder="e.g. Profiles, Glass"></div>' +
     '<div class="fg"><label>Unit</label><select id="it-unit">' + unitOpts + '</select></div>' +
-    '<div class="fg"><label>Opening Qty</label><input id="it-qty" type="number" step="0.01" value="' + (it.qty||0) + '"></div>' +
+    '<div class="fg"><label>Opening Qty</label><input id="it-qty" type="number" step="0.01" value="' + (it.openingQty !== undefined ? it.openingQty : (it.qty||0)) + '"></div>' +
     '<div class="fg"><label>Reorder Level</label><input id="it-reorder" type="number" step="0.01" value="' + (it.reorderLevel||0) + '"></div>' +
-    '<div class="fg"><label>Cost Price (\u20B9)</label><input id="it-cost" type="number" step="0.01" value="' + (it.costPrice||0) + '"></div>' +
+    // Must show the immutable openingCost, not costPrice (the live WAC), because saveItem
+    // writes this field back to openingCost. costPrice is the fallback for pre-migration items.
+    '<div class="fg"><label>Opening Cost (\u20B9)</label><input id="it-cost" type="number" step="0.01" value="' + (it.openingCost !== undefined ? it.openingCost : (it.costPrice||0)) + '"></div>' +
     '<div class="fg"><label>Sale Price (\u20B9)</label><input id="it-sale" type="number" step="0.01" value="' + (it.salePrice||0) + '"></div>' +
     '<div class="fg full"><label>Description</label><textarea id="it-desc">' + esc(it.description||'') + '</textarea></div>' +
     '</div>',
@@ -1238,25 +1539,53 @@ function openItemForm(id) {
 function saveItem(id) {
   var name = document.getElementById('it-name').value.trim();
   if (!name) { toast('Name is required', 'error'); return; }
+  var dupItem = DB.items.find(function(x){ return sameText(x.name, name) && x.id !== (id||''); });
+  if (dupItem) { toast('An item with this name already exists', 'error'); return; }
+  var oQty  = parseFloat(document.getElementById('it-qty').value)    || 0;
+  var oCost = parseFloat(document.getElementById('it-cost').value)   || 0;
   var it = {
     id: id || uid(), name: name,
     code: document.getElementById('it-code').value,
     category: document.getElementById('it-cat').value,
     unit: document.getElementById('it-unit').value,
-    qty: parseFloat(document.getElementById('it-qty').value) || 0,
+    qty: oQty,
+    openingQty: oQty,
+    openingCost: oCost,
     reorderLevel: parseFloat(document.getElementById('it-reorder').value) || 0,
-    costPrice: parseFloat(document.getElementById('it-cost').value) || 0,
+    costPrice: oCost,
     salePrice: parseFloat(document.getElementById('it-sale').value) || 0,
     description: document.getElementById('it-desc').value,
     lastModified: Date.now()
   };
-  if (id) { var idx = DB.items.findIndex(function(x){ return x.id===id; }); DB.items[idx] = it; }
+  if (id) {
+    var idx = DB.items.findIndex(function(x){ return x.id===id; });
+    var oldName = DB.items[idx].name;
+    DB.items[idx] = it;
+    // If the item was renamed, cascade it across all historical documents
+    if (oldName !== name) {
+      var _ts = Date.now();
+      DB.salesInvoices.concat(DB.purchaseBills, DB.proformaInvoices||[]).forEach(function(d){
+        var modified = false;
+        (d.lines||[]).forEach(function(l){ if (sameText(l.item, oldName)) { l.item = name; modified = true; } });
+        if (modified) d.lastModified = _ts;
+      });
+    }
+  }
   else { DB.items.push(it); }
+  rebuildLedgersAndStock();
   saveDB(); closeModal(); toast('Item saved'); renderInventory();
 }
 function deleteItem(id) {
-  if (!confirm('Delete item?')) return;
+  var it = DB.items.find(function(x){ return x.id===id; });
+  if (!it) return;
+  var name = it.name;
+  var usedIn = DB.salesInvoices.some(function(i){ return (i.lines||[]).some(function(l){ return sameText(l.item, name); }); }) ||
+               DB.purchaseBills.some(function(i){ return (i.lines||[]).some(function(l){ return sameText(l.item, name); }); });
+  if (usedIn) { toast('Cannot delete — item appears in existing invoices', 'error'); return; }
+  if (!confirm('Delete ' + name + '?')) return;
   DB.items = DB.items.filter(function(x){ return x.id !== id; });
+  markDeleted(id);
+  rebuildLedgersAndStock();
   saveDB(); toast('Deleted'); renderInventory();
 }
 
@@ -1303,6 +1632,7 @@ function previewCSV(e) {
         id: uid(), name: obj.name, code: obj.code||'', category: obj.category||'',
         unit: obj.unit||'Nos',
         qty: parseFloat(obj.qty)||0,
+        openingQty: parseFloat(obj.qty)||0,
         reorderLevel: parseFloat(obj.reorderlevel)||0,
         costPrice: parseFloat(obj.costprice)||0,
         salePrice: parseFloat(obj.saleprice)||0,
@@ -1381,6 +1711,16 @@ function currentFY() {
 function filterFY(arr, fy) {
   return arr.filter(function(i){ return fyOfDate(i.date)===fy; });
 }
+// Return the last day (YYYY-MM-DD) of a given FY label e.g. "2024-25" → "2025-03-31"
+function fyEndDate(fy) {
+  var endYear = parseInt(fy.split('-')[0]) + 1;
+  return endYear + '-03-31';
+}
+// Filter array to all records on or before the end of the given FY ("as of" view)
+function upToFY(arr, fy) {
+  var cutoff = fyEndDate(fy);
+  return arr.filter(function(i){ return i.date && i.date <= cutoff; });
+}
 // Month keys within an FY (Apr–Mar order)
 function monthsInFY(fy) {
   var startY = parseInt(fy.split('-')[0]);
@@ -1396,6 +1736,14 @@ function groupByMonth(arr) {
     g[k].sort(function(a,b){ var d=a.date.localeCompare(b.date); return d!==0?d:(a.number||'').localeCompare(b.number||''); });
   });
   return g;
+}
+function fyPickerHTML(id, onChange) {
+  var arr = DB.salesInvoices.concat(DB.purchaseBills);
+  return '<div style="margin-bottom:16px">' + fySelector(id, arr, onChange) + '</div>';
+}
+function getRepFY(id) {
+  var el = document.getElementById(id);
+  return el ? el.value : currentFY();
 }
 function fySelector(id, arr, onChange) {
   var fys = allFYs(arr); var cur = currentFY();
@@ -1481,6 +1829,7 @@ function piRow(i) {
     '</td></tr>';
 }
 function openPIForm(prefillId, defaultParty) {
+  invType = 'sales'; // PIs always price at sale price — reset in case a purchase bill was opened before
   var prefill = prefillId ? (DB.proformaInvoices||[]).find(function(x){ return x.id===prefillId; }) : null;
   piLines = prefill ? prefill.lines.map(function(ln){ return { id: uid(), item: ln.item, qty: ln.qty, price: ln.price, amount: ln.amount }; })
                     : [{ id: uid(), item: '', qty: 1, price: 0, amount: 0 }];
@@ -1490,6 +1839,11 @@ function openPIForm(prefillId, defaultParty) {
     var sel = (prefill && p.name===prefill.party) || (!prefill && defaultParty && p.name===defaultParty);
     partyOpts += '<option' + (sel ? ' selected' : '') + '>' + esc(p.name) + '</option>';
   });
+  // Keep a PI's party selectable even if it is no longer in the list (renamed/removed/a Supplier),
+  // as editInv does — otherwise re-saving silently blanks it or fails with "select a customer".
+  var prefParty = prefill ? prefill.party : defaultParty;
+  if (prefParty && !DB.parties.some(function(p){ return p.type !== 'Supplier' && p.name === prefParty; }))
+    partyOpts += '<option selected>' + esc(prefParty) + '</option>';
   var body =
     '<div class="form-grid" style="margin-bottom:16px">' +
     '<div class="fg"><label>PI No.</label><input id="pi-no" value="' + num + '"></div>' +
@@ -1545,7 +1899,8 @@ function piLineItemChange(input, id) {
   var it = findItemByName(input.value);
   if (it) {
     var pe = document.getElementById('pi-prc-'+id);
-    if (pe && !pe.value) { pe.value = it.salePrice||0; ln.price = it.salePrice||0; }
+    var defPrice = (invType === 'purchases') ? (it.costPrice||0) : (it.salePrice||0);
+    if (pe && !pe.value) { pe.value = defPrice; ln.price = defPrice; }
     var qe = document.getElementById('pi-qty-'+id);
     if (qe && qe.value && pe) piLineCalc(id, 'price');
   }
@@ -1601,7 +1956,7 @@ function piRecalc() {
 function savePI(editId) {
   var party = document.getElementById('pi-party').value;
   if (!party) { toast('Please select a customer', 'error'); return; }
-  var valid = piLines.filter(function(l){ return l.item && (l.amount||0)>0; });
+  var valid = piLines.filter(function(l){ if (l.item) l.item = l.item.trim(); return l.item && (l.amount||0)>0; }); // trim: "  " is not an item
   if (!valid.length) { toast('Add at least one line item', 'error'); return; }
   var sub = valid.reduce(function(s,l){ return s+(l.amount||0); }, 0);
   var disc = parseFloat(document.getElementById('pi-disc').value)||0;
@@ -1634,14 +1989,19 @@ function savePI(editId) {
     });
     DB.counters.proforma++;
   }
-  saveDB(); closeModal(); redrawPI();
+  saveDB(); closeModal();
   if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else redrawPI();
+  return true; // lets the mobile wrapper know the PI was really saved
 }
 function editPI(id) { openPIForm(id); }
 function deletePI(id) {
   if (!confirm('Delete this proforma invoice? This cannot be undone.')) return;
   DB.proformaInvoices = (DB.proformaInvoices||[]).filter(function(x){ return x.id!==id; });
-  saveDB(); toast('Deleted'); redrawPI();
+  markDeleted(id);
+  saveDB(); toast('Deleted');
+  if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else redrawPI();
 }
 function viewPI(id) {
   var pi = (DB.proformaInvoices||[]).find(function(x){ return x.id===id; }); if (!pi) return;
@@ -1757,18 +2117,19 @@ function convertPIToInvoice(id) {
     status: 'Unpaid'
   };
 
-  // Apply stock effect (deduct sold qty) + auto-create missing inventory items
+  // Auto-create missing inventory items (qty/costPrice set by rebuild below)
   inv.lines.forEach(function(ln){
-    var it = findItemByName(ln.item);
-    if (it) { it.qty = (it.qty||0) - ln.qty; }
-    else { DB.items.push({ id: uid(), name: ln.item, code:'', category:'', unit:'Nos', qty:0, reorderLevel:0, costPrice:0, salePrice: ln.price, description:'' }); }
+    if (!findItemByName(ln.item)) {
+      DB.items.push({ id: uid(), name: ln.item, code:'', category:'', unit:'Nos',
+        qty:0, openingQty:0, openingCost:0, reorderLevel:0,
+        costPrice:0, salePrice: ln.price, description:'' });
+    }
   });
-  // Apply party balance effect
-  var p = DB.parties.find(function(x){ return x.name===pi.party; });
-  if (p) p.balance = (p.balance||0) + inv.total;
 
   DB.salesInvoices.push(inv);
   DB.counters.sales++;
+  // Rebuild everything from scratch — quantities, WAC, party balances all recomputed correctly
+  rebuildLedgersAndStock();
   pi.status = 'Converted';
   pi.convertedInvoiceId = inv.id;
   pi.convertedInvoiceNumber = invNumber;
@@ -1782,6 +2143,7 @@ function convertPIToInvoice(id) {
   if (_mobileMode && _driveToken && checkInternet()) {
     setSyncStatus('Pushing conversion to Drive...');
     driveListFile(GDRIVE_DATA_FILENAME, function(err, dfile) {
+      if (err) { setSyncStatus('Sync failed — tap Sync to retry'); return; } // else we'd POST a duplicate file
       driveWriteFile(GDRIVE_DATA_FILENAME, dfile ? dfile.id : null, DB, function(err2) {
         if (!err2) {
           setSyncStatus('Conversion synced to Drive \u2713');
@@ -1828,7 +2190,7 @@ var _invType='sales';
 function redrawInvFY(t) { if(t)_invType=t; drawInvFY(_invType); }
 function drawInvFY(type) { if(type)_invType=type;
   var isSales = type === 'sales';
-  var all = isSales ? DB.salesInvoices : DB.purchaseBills;
+  var all = (isSales ? DB.salesInvoices : DB.purchaseBills).filter(function(x){ return !x._seriesMarker; });
   var fy = (document.getElementById('inv-fy-sel')||{}).value || currentFY();
   var q = ((document.getElementById('inv-search')||{}).value||'').toLowerCase();
   var statusF = (document.getElementById('inv-status-filter')||{}).value||'';
@@ -1937,36 +2299,66 @@ function togglePaid(id, type) {
   var arr = type === 'sales' ? DB.salesInvoices : DB.purchaseBills;
   var inv = arr.find(function(x){ return x.id===id; });
   if (!inv) return;
-  inv.status = inv.status === 'Paid' ? 'Unpaid' : 'Paid';
+  var isSales = type === 'sales';
+  if (inv.status === 'Paid') {
+    // Mark Unpaid: remove any auto-payment linked to this invoice
+    var removedPayIds = (DB.payments||[]).filter(function(p){ return p.linkedInvId === id; }).map(function(p){ return p.id; });
+    DB.payments = (DB.payments||[]).filter(function(p){ return p.linkedInvId !== id; });
+    markDeleted(removedPayIds); // so a Drive sync doesn't bring the payment back
+    inv.status = 'Unpaid';
+    inv.payMode = 'Credit'; // keep the edit form consistent with the status
+  } else {
+    // Mark Paid: create a linked auto-payment record
+    if (!DB.payments) DB.payments = [];
+    var tp = findPartyByName(inv.party);
+    var payMode = (inv.payMode === 'Credit' || !inv.payMode) ? 'Bank Transfer' : inv.payMode;
+    DB.payments.push({
+      id: uid(), party: inv.party, partyId: tp ? tp.id : '',
+      date: inv.date, type: isSales ? 'received' : 'paid',
+      amount: inv.total, mode: payMode,
+      ref: 'Marked paid: ' + inv.number,
+      linkedInvId: id,
+      lastModified: Date.now()
+    });
+    inv.status = 'Paid';
+    inv.payMode = payMode; // otherwise a Paid invoice still says Credit and flips to Unpaid on next edit-save
+  }
+  inv.lastModified = Date.now(); // status change must win the Drive merge
+  rebuildLedgersAndStock();
   saveDB(); toast('Status updated');
-  type === 'sales' ? redrawInvFY('sales') : redrawInvFY('purchases');
+  if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else { type === 'sales' ? redrawInvFY('sales') : redrawInvFY('purchases'); }
 }
 function deleteInv(id, type) {
-  if (!confirm('Delete this entry? Stock quantities will be reversed.')) return;
+  if (!confirm('Delete this entry?')) return;
   var arr = type === 'sales' ? DB.salesInvoices : DB.purchaseBills;
   var inv = arr.find(function(x){ return x.id===id; });
-  if (inv && inv.lines) {
-    inv.lines.forEach(function(ln){
-      var it = findItemByName(ln.item);
-      if (it) {
-        if (type === 'sales') {
-          // reverse: add back qty that was deducted
-          it.qty = (it.qty||0) + ln.qty;
-        } else {
-          // reverse: deduct qty that was added, recalc WAC if possible
-          var newQty = (it.qty||0) - ln.qty;
-          it.qty = newQty < 0 ? 0 : newQty;
-        }
-      }
-    });
-    // Reverse party balance
-    var p = DB.parties.find(function(x){ return x.name===inv.party; });
-    if (p) p.balance = type === 'sales' ? (p.balance||0) - inv.total : (p.balance||0) + inv.total;
-  }
+  if (!inv) return;
   if (type === 'sales') DB.salesInvoices = DB.salesInvoices.filter(function(x){ return x.id!==id; });
   else DB.purchaseBills = DB.purchaseBills.filter(function(x){ return x.id!==id; });
-  saveDB(); toast('Deleted & stock reversed');
-  type === 'sales' ? redrawInvFY('sales') : redrawInvFY('purchases');
+  // Remove any auto-generated payment linked to this invoice
+  var removedPayIds = (DB.payments||[]).filter(function(p){ return p.linkedInvId === id; }).map(function(p){ return p.id; });
+  DB.payments = (DB.payments||[]).filter(function(p){ return p.linkedInvId !== id; });
+  markDeleted([id].concat(removedPayIds));
+  // A PI converted into this invoice must not stay 'Converted' pointing at nothing —
+  // reopen it so it can be converted again (convertPIToInvoice only accepts Open PIs).
+  var reopened = 0;
+  if (type === 'sales') {
+    (DB.proformaInvoices||[]).forEach(function(pi){
+      if (pi.status === 'Converted' && pi.convertedInvoiceId === id) {
+        pi.status = 'Open';
+        delete pi.convertedInvoiceId;
+        delete pi.convertedInvoiceNumber;
+        pi.lastModified = Date.now();
+        reopened++;
+      }
+    });
+  }
+  // Rebuild everything from scratch — quantities, WAC, party balances all recomputed correctly
+  rebuildLedgersAndStock();
+  saveDB(); toast(reopened ? 'Deleted — linked proforma reopened' : 'Deleted');
+  if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else { type === 'sales' ? redrawInvFY('sales') : redrawInvFY('purchases'); }
 }
 
 function editInv(id, type) {
@@ -2026,54 +2418,36 @@ function saveEditInv(id, type) {
 
   var party = document.getElementById('inv-party').value;
   if (!party) { toast('Please select a party', 'error'); return; }
-  var valid = invLines.filter(function(l){ return l.item && (l.amount||0)>0; });
+  var valid = invLines.filter(function(l){ if (l.item) l.item = l.item.trim(); return l.item && (l.amount||0)>0; }); // trim: "  " is not an item
   if (!valid.length) { toast('Add at least one line item', 'error'); return; }
+
+  // Same duplicate-number rule as saveInv, ignoring the invoice being edited itself.
+  // Checked before anything is mutated so a rejected save changes nothing.
+  var newNo = document.getElementById('inv-no').value.trim() || inv.number;
+  var numClash = arr.find(function(x){ return x.id !== id && x.number === newNo; });
+  if (numClash) { toast('"' + newNo + '" already exists — use a different number', 'error'); return; }
 
   var sub = valid.reduce(function(s,l){ return s+(l.amount||0); }, 0);
   var disc = parseFloat(document.getElementById('inv-disc').value)||0;
   var total = Math.round(sub - disc);
-  var roundOff = total - (sub - disc);
   var payMode = document.getElementById('inv-pay').value;
 
-  // ── Step 1: Reverse the OLD invoice's effect on stock (using a snapshot, not live data) ──
-  var oldLines = inv.lines || [];
-  oldLines.forEach(function(ln){
-    var it = findItemByName(ln.item);
-    if (it) it.qty = isSales ? (it.qty||0) + ln.qty : Math.max(0, (it.qty||0) - ln.qty);
-  });
-  // Reverse OLD party balance effect (on the OLD party, in case party was changed)
-  var oldParty = DB.parties.find(function(x){ return x.name===inv.party; });
-  if (oldParty) oldParty.balance = isSales ? (oldParty.balance||0) - inv.total : (oldParty.balance||0) + inv.total;
-
-  // ── Step 2: Apply the NEW invoice's effect on stock ──
+  // Auto-create any new items introduced in the edit (qty/costPrice set by rebuild below)
   valid.forEach(function(ln){
-    var it = findItemByName(ln.item);
-    if (it) {
-      if (isSales) {
-        it.qty = (it.qty||0) - ln.qty;
-      } else {
-        if (ln.price > 0) {
-          var oldVal = (it.qty||0) * (it.costPrice||0);
-          var newVal = ln.qty * ln.price;
-          var newQty = (it.qty||0) + ln.qty;
-          it.costPrice = newQty > 0 ? (oldVal + newVal) / newQty : ln.price;
-        }
-        it.qty = (it.qty||0) + ln.qty;
-      }
-    } else {
-      // Auto-create inventory item if it doesn't exist
+    if (!findItemByName(ln.item)) {
       DB.items.push({ id: uid(), name: ln.item, code: '', category: '', unit: 'Nos',
-        qty: isSales ? 0 : ln.qty, reorderLevel: 0,
+        qty: 0, openingQty: 0, openingCost: isSales ? 0 : ln.price, reorderLevel: 0,
         costPrice: isSales ? 0 : ln.price, salePrice: isSales ? ln.price : 0, description: '' });
     }
   });
 
-  // Apply NEW party balance effect (on the NEW party — usually same as old)
-  var newParty = findPartyByName(party);
-  if (newParty) newParty.balance = isSales ? (newParty.balance||0) + total : (newParty.balance||0) - total;
+  // ── Update the invoice record itself ──
+  // Strip any old auto-payment linked to this invoice before re-evaluating payMode
+  var oldPayIds = (DB.payments||[]).filter(function(p){ return p.linkedInvId === id; }).map(function(p){ return p.id; });
+  DB.payments = (DB.payments||[]).filter(function(p){ return p.linkedInvId !== id; });
+  markDeleted(oldPayIds); // the replacement payment gets a new id; the old one must not return via sync
 
-  // ── Step 3: Update the invoice record itself ──
-  inv.number = document.getElementById('inv-no').value || inv.number;
+  inv.number = newNo;
   inv.party = party;
   inv.date = document.getElementById('inv-date').value;
   inv.payMode = payMode;
@@ -2085,8 +2459,25 @@ function saveEditInv(id, type) {
   inv.status = payMode === 'Credit' ? 'Unpaid' : 'Paid';
   inv.lastModified = Date.now();
 
+  // If new payMode is Cash/Bank, regenerate the linked auto-payment
+  if (payMode !== 'Credit') {
+    if (!DB.payments) DB.payments = [];
+    var editParty = findPartyByName(party);
+    DB.payments.push({
+      id: uid(), party: party, partyId: editParty ? editParty.id : '',
+      date: inv.date, type: isSales ? 'received' : 'paid',
+      amount: total, mode: payMode,
+      ref: 'Auto-receipt: ' + inv.number,
+      linkedInvId: id,
+      lastModified: Date.now()
+    });
+  }
+
+  // Rebuild everything from scratch — quantities, WAC, party balances all recomputed correctly
+  rebuildLedgersAndStock();
   saveDB(); closeModal(); toast('Updated successfully');
-  isSales ? redrawInvFY('sales') : redrawInvFY('purchases');
+  if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else { isSales ? redrawInvFY('sales') : redrawInvFY('purchases'); }
 }
 
 
@@ -2154,7 +2545,8 @@ function lineItemChange(input, id) {
   var it = findItemByName(input.value);
   if (it) {
     var pe = document.getElementById('prc-'+id);
-    if (pe && !pe.value) { pe.value = it.salePrice||0; ln.price = it.salePrice||0; }
+    var defPrice = (invType === 'purchases') ? (it.costPrice||0) : (it.salePrice||0);
+    if (pe && !pe.value) { pe.value = defPrice; ln.price = defPrice; }
     // Auto-fill amount if qty already entered
     var qe = document.getElementById('qty-'+id);
     if (qe && qe.value && pe) lineCalc(id, 'price');
@@ -2217,12 +2609,11 @@ function recalc() {
 function saveInv() {
   var party = document.getElementById('inv-party').value;
   if (!party) { toast('Please select a party', 'error'); return; }
-  var valid = invLines.filter(function(l){ return l.item && (l.amount||0)>0; });
+  var valid = invLines.filter(function(l){ if (l.item) l.item = l.item.trim(); return l.item && (l.amount||0)>0; }); // trim: "  " is not an item
   if (!valid.length) { toast('Add at least one line item', 'error'); return; }
   var sub = valid.reduce(function(s,l){ return s+(l.amount||0); }, 0);
   var disc = parseFloat(document.getElementById('inv-disc').value)||0;
   var total = Math.round(sub - disc);
-  var roundOff = total - (sub - disc);
   var payMode = document.getElementById('inv-pay').value;
   var num = document.getElementById('inv-no').value.trim();
   if (!num) { toast('Invoice number is required', 'error'); return; }
@@ -2241,42 +2632,39 @@ function saveInv() {
     lastModified: Date.now()
   };
   var isSales = invType === 'sales';
-  valid.forEach(function(ln){
-    var it = findItemByName(ln.item);
-    if (it) {
-      if (isSales) {
-        it.qty = it.qty - ln.qty;
-      } else {
-        if (ln.price > 0) {
-          var oldVal = (it.qty||0) * (it.costPrice||0);
-          var newVal = ln.qty * ln.price;
-          var newQty = (it.qty||0) + ln.qty;
-          it.costPrice = newQty > 0 ? (oldVal + newVal) / newQty : ln.price;
-        }
-        it.qty = (it.qty||0) + ln.qty;
-      }
-    }
-  });
-  // Auto-create inventory item if it doesn't exist
+  // Auto-create inventory item if it doesn't exist (qty/costPrice set by rebuild below)
   valid.forEach(function(ln){
     if (!findItemByName(ln.item)) {
       DB.items.push({ id: uid(), name: ln.item, code: '', category: '', unit: 'Nos',
-        qty: isSales ? 0 : ln.qty,
+        qty: 0,
+        openingQty: 0,
+        openingCost: isSales ? 0 : ln.price,
         reorderLevel: 0,
         costPrice: isSales ? 0 : ln.price,
         salePrice: isSales ? ln.price : 0,
         description: '' });
     }
   });
-  var p = findPartyByName(party);
-  if (p) p.balance = isSales ? (p.balance||0)+total : (p.balance||0)-total;
   if (isSales) { DB.salesInvoices.push(inv); DB.counters.sales++; }
   else { DB.purchaseBills.push(inv); DB.counters.purchase++; }
+  var invParty = findPartyByName(party);
+  if (payMode !== 'Credit') {
+    // Cash / Bank Transfer — auto-create a matching payment so computePartyBalance stays zero
+    if (!DB.payments) DB.payments = [];
+    DB.payments.push({
+      id: uid(), party: party, partyId: invParty ? invParty.id : '',
+      date: inv.date, type: isSales ? 'received' : 'paid',
+      amount: total, mode: payMode,
+      ref: 'Auto-receipt: ' + num,
+      linkedInvId: inv.id,
+      lastModified: Date.now()
+    });
+  }
+  // Rebuild everything from scratch — quantities, WAC, party balances all recomputed correctly
+  rebuildLedgersAndStock();
   saveDB(); closeModal(); toast('Invoice saved & posted');
-  isSales ? redrawInvFY('sales') : redrawInvFY('purchases');
-  // Refresh ledger if visible, or dashboard
   if (document.getElementById('ledger-detail')) showLedgerDetail();
-  else _refreshCurrentPage();
+  else { isSales ? redrawInvFY('sales') : redrawInvFY('purchases'); }
 }
 function viewInv(id, type) {
   var arr = type === 'sales' ? DB.salesInvoices : DB.purchaseBills;
@@ -2388,7 +2776,7 @@ function openAccForm(id) {
     '<div class="fg full"><label>Account Name *</label><input id="ac-name" value="' + esc(a.name||'') + '" placeholder="e.g. Office Expenses"></div>' +
     '<div class="fg"><label>Type *</label><select id="ac-type">' + typeOpts + '</select></div>' +
     '<div class="fg"><label>Group</label><input id="ac-group" value="' + esc(a.group||'') + '" placeholder="e.g. Current Asset"></div>' +
-    '<div class="fg"><label>Opening Balance (\u20B9)</label><input id="ac-bal" type="number" step="0.01" value="' + (a.balance||0) + '"></div>' +
+    '<div class="fg"><label>Opening Balance (\u20B9)</label><input id="ac-bal" type="number" step="0.01" value="' + (a.openingBalance || 0) + '"></div>' + // never fall back to a.balance: that is the computed total (incl. journals) and would be saved back as the opening, doubling it
     '</div>',
     '<button class="btn btn-ghost" onclick="closeModal()">Cancel</button>' +
     '<button class="btn btn-primary" onclick="saveAcc(\'' + (id||'') + '\')"><i class="ti ti-check"></i>Save</button>'
@@ -2397,9 +2785,30 @@ function openAccForm(id) {
 function saveAcc(id) {
   var name = document.getElementById('ac-name').value.trim();
   if (!name) { toast('Name required', 'error'); return; }
-  var a = { id: id||uid(), name: name, type: document.getElementById('ac-type').value, group: document.getElementById('ac-group').value, balance: parseFloat(document.getElementById('ac-bal').value)||0 };
-  if (id) { var idx = DB.accounts.findIndex(function(x){ return x.id===id; }); DB.accounts[idx] = Object.assign({}, DB.accounts[idx], a); }
+  var dupAcc = DB.accounts.find(function(x){ return sameText(x.name, name) && x.id !== (id||''); });
+  if (dupAcc) { toast('An account with this name already exists', 'error'); return; }
+  var ob = parseFloat(document.getElementById('ac-bal').value) || 0;
+  var a = { id: id||uid(), name: name, type: document.getElementById('ac-type').value, group: document.getElementById('ac-group').value, balance: ob, openingBalance: ob, lastModified: Date.now() };
+  if (id) {
+    var idx = DB.accounts.findIndex(function(x){ return x.id===id; });
+    var prev = DB.accounts[idx];
+    var renamed = prev.name !== name;
+    // rebuildLedgersAndStock finds these by exact name, so renaming one would silently
+    // detach it from every transaction.
+    if (renamed && prev.system) { toast('"' + prev.name + '" is a system account and cannot be renamed', 'error'); return; }
+    // Allow openingBalance to be updated — user has explicitly typed a new value
+    DB.accounts[idx] = Object.assign({}, prev, a);
+    // Journal lines reference accounts by NAME — carry a rename through so they don't orphan
+    if (renamed) {
+      (DB.journalEntries||[]).forEach(function(je){
+        var touched = false;
+        (je.lines||[]).forEach(function(l){ if (sameText(l.account, prev.name)) { l.account = name; touched = true; } });
+        if (touched) je.lastModified = a.lastModified;
+      });
+    }
+  }
   else { DB.accounts.push(a); }
+  rebuildLedgersAndStock();
   saveDB(); closeModal(); toast('Account saved'); renderCOA();
 }
 function viewAccDetail(id) {
@@ -2408,7 +2817,8 @@ function viewAccDetail(id) {
   var txns = [];
   DB.journalEntries.forEach(function(je){
     (je.lines||[]).forEach(function(l){
-      if (l.account === a.name) txns.push({date:je.date, narration:je.narration, dr:l.dr||0, cr:l.cr||0});
+      // Same account match as rebuildLedgersAndStock; saveJE stores amounts as debit/credit
+      if (l.account === a.id || sameText(l.account, a.name)) txns.push({date:je.date, narration:je.narration, dr:l.debit||0, cr:l.credit||0});
     });
   });
   var html = '<div style="margin-bottom:12px;font-size:13px;color:var(--text2)">Type: <strong style="color:var(--text)">' + esc(a.type) + '</strong>' + (a.group ? '&nbsp;·&nbsp;Group: <strong style="color:var(--text)">' + esc(a.group) + '</strong>' : '') + '&nbsp;·&nbsp;Balance: <strong style="color:var(--accent)">' + fmt(a.balance||0) + '</strong></div>';
@@ -2422,8 +2832,18 @@ function viewAccDetail(id) {
   modal(esc(a.name) + ' — Account Detail', html, '<button class="btn btn-ghost" onclick="closeModal()">Close</button>' + '<button class="btn btn-primary" onclick="closeModal();openAccForm(&quot;' + id + '&quot;)"><i class="ti ti-edit"></i>Edit</button>', true);
 }
 function deleteAcc(id) {
+  var delAcc = DB.accounts.find(function(x){ return x.id===id; });
+  if (!delAcc) return;
+  // Deleting an account that journal lines point at would silently drop those lines from
+  // the ledgers and unbalance the Trial Balance / Balance Sheet.
+  var usedInJE = (DB.journalEntries||[]).some(function(je){
+    return (je.lines||[]).some(function(l){ return l.account === id || sameText(l.account, delAcc.name); });
+  });
+  if (usedInJE) { toast('Cannot delete — account is used in journal entries', 'error'); return; }
   if (!confirm('Delete account?')) return;
-  DB.accounts = DB.accounts.filter(function(x){ return x.id!==id; });
+  DB.accounts =DB.accounts.filter(function(x){ return x.id!==id; });
+  markDeleted(id);
+  rebuildLedgersAndStock();
   saveDB(); toast('Deleted'); renderCOA();
 }
 
@@ -2512,23 +2932,38 @@ function updateJEBal() {
 function saveJE() {
   var narr = document.getElementById('je-narr').value.trim();
   if (!narr) { toast('Narration required', 'error'); return; }
-  var td = jeLines.reduce(function(s,l){ return s+(l.debit||0); }, 0);
-  var tc = jeLines.reduce(function(s,l){ return s+(l.credit||0); }, 0);
+  // Validate exactly the rows that will be saved. (Previously the balance was checked on
+  // every row, then rows without an account were dropped, which could unbalance the entry.)
+  var jeRows = [];
+  for (var i = 0; i < jeLines.length; i++) {
+    var l = jeLines[i];
+    var acctText = (l.account || '').trim();
+    var hasAmt = (l.debit || 0) > 0 || (l.credit || 0) > 0;
+    if (!acctText && !hasAmt) continue; // untouched blank row
+    if (!acctText) { toast('A row has an amount but no account', 'error'); return; }
+    if (!hasAmt) continue;              // account picked but no amount — ignore
+    var acct = DB.accounts.find(function(a){ return a.id === acctText || sameText(a.name, acctText); });
+    if (!acct) { toast('Account "' + acctText + '" does not exist — pick one from the list', 'error'); return; }
+    jeRows.push(Object.assign({}, l, { account: acct.name })); // store the canonical name
+  }
+  if (jeRows.length < 2) { toast('A journal entry needs at least two lines with amounts', 'error'); return; }
+  var td = jeRows.reduce(function(s,l){ return s+(l.debit||0); }, 0);
+  var tc = jeRows.reduce(function(s,l){ return s+(l.credit||0); }, 0);
+  if (td <= 0) { toast('Entry total cannot be zero', 'error'); return; }
   if (Math.abs(td-tc) > 0.01) { toast('Not balanced — Debit must equal Credit', 'error'); return; }
+  var jeNo = document.getElementById('je-no').value.trim();
+  if (jeNo && DB.journalEntries.some(function(x){ return x.number === jeNo; })) {
+    toast('Journal number "' + jeNo + '" already exists', 'error'); return;
+  }
   var je = {
-    id: uid(), number: document.getElementById('je-no').value,
+    id: uid(), number: jeNo,
     date: document.getElementById('je-date').value,
-    narration: narr, lines: jeLines.filter(function(l){ return l.account; }),
-    totalDebit: td, totalCredit: tc
+    narration: narr, lines: jeRows,
+    totalDebit: td, totalCredit: tc,
+    lastModified: Date.now() // needed so Drive merge treats this entry as current
   };
-  je.lines.forEach(function(l){
-    var ac = DB.accounts.find(function(a){ return a.name===l.account; });
-    if (ac) {
-      if (ac.type==='Asset'||ac.type==='Expense') ac.balance = (ac.balance||0)+(l.debit||0)-(l.credit||0);
-      else ac.balance = (ac.balance||0)+(l.credit||0)-(l.debit||0);
-    }
-  });
   DB.journalEntries.push(je); DB.counters.journal++;
+  rebuildLedgersAndStock(); // Delegate all balance math to the global engine
   saveDB(); closeModal(); toast('Journal entry posted'); renderJournal();
 }
 function viewJE(id) {
@@ -2558,8 +2993,10 @@ function viewJE(id) {
   modal('Journal Entry ' + je.number, body, '<button class="btn btn-ghost" onclick="closeModal()">Close</button>');
 }
 function deleteJE(id) {
-  if (!confirm('Delete entry? Account balances will not be reversed.')) return;
+  if (!confirm('Delete this journal entry?')) return;
   DB.journalEntries = DB.journalEntries.filter(function(x){ return x.id!==id; });
+  markDeleted(id);
+  rebuildLedgersAndStock();
   saveDB(); toast('Deleted'); renderJournal();
 }
 
@@ -2585,243 +3022,6 @@ function switchTab(el, type) {
   ({ pl: showPL, tb: showTB, bs: showBS, stock: showStock, outstanding: showOutstanding, ledger: showLedger })[type]();
 }
 function showPL() {
-  var tSales = DB.salesInvoices.reduce(function(s,i){ return s+(i.total||0); }, 0);
-  var tPurch = DB.purchaseBills.reduce(function(s,i){ return s+(i.total||0); }, 0);
-  var otherIncome = DB.accounts.filter(function(a){ return a.type==='Income'&&a.name!=='Sales Revenue'; }).reduce(function(s,a){ return s+(a.balance||0); }, 0);
-  var opex = DB.accounts.filter(function(a){ return a.type==='Expense'&&a.name!=='Purchase'; }).reduce(function(s,a){ return s+(a.balance||0); }, 0);
-  var gross = tSales - tPurch;
-  var net = gross + otherIncome - opex;
-
-  var html = '<div class="card" style="max-width:560px;margin:0 auto">';
-  html += '<div style="text-align:center;margin-bottom:20px"><div style="font-size:16px;font-weight:600">' + esc(DB.settings.company) + '</div>';
-  html += '<div style="font-size:12px;color:var(--text3);margin-top:2px">Profit &amp; Loss &middot; FY ' + esc(DB.settings.financialYear) + '</div></div>';
-
-  html += '<div class="rsec">Revenue</div>';
-  html += '<div class="rrow"><span>Sales Revenue</span><span style="font-family:\'DM Mono\',monospace">' + fmt(tSales) + '</span></div>';
-  DB.accounts.filter(function(a){ return a.type==='Income'&&a.name!=='Sales Revenue'&&(a.balance||0)>0; }).forEach(function(a){
-    html += '<div class="rrow rindent"><span>' + esc(a.name) + '</span><span style="font-family:\'DM Mono\',monospace">' + fmt(a.balance) + '</span></div>';
-  });
-  html += '<div class="rtot"><span>Total Revenue</span><span style="color:var(--green);font-family:\'DM Mono\',monospace">' + fmt(tSales+otherIncome) + '</span></div>';
-
-  html += '<div class="rsec" style="margin-top:16px">Cost of Goods Sold</div>';
-  html += '<div class="rrow"><span>Purchases</span><span style="font-family:\'DM Mono\',monospace">' + fmt(tPurch) + '</span></div>';
-  html += '<div class="rtot"><span>Gross Profit</span><span style="color:' + (gross>=0?'var(--green)':'var(--red)') + ';font-family:\'DM Mono\',monospace">' + fmt(gross) + '</span></div>';
-
-  if (opex > 0) {
-    html += '<div class="rsec" style="margin-top:16px">Operating Expenses</div>';
-    DB.accounts.filter(function(a){ return a.type==='Expense'&&a.name!=='Purchase'&&(a.balance||0)>0; }).forEach(function(a){
-      html += '<div class="rrow rindent"><span>' + esc(a.name) + '</span><span style="font-family:\'DM Mono\',monospace">' + fmt(a.balance) + '</span></div>';
-    });
-    html += '<div class="rtot"><span>Total Expenses</span><span style="color:var(--red);font-family:\'DM Mono\',monospace">' + fmt(opex) + '</span></div>';
-  }
-
-  html += '<div style="background:rgba(79,142,247,.1);border:1px solid rgba(79,142,247,.2);border-radius:var(--radius2);padding:14px 18px;margin-top:16px;display:flex;justify-content:space-between;align-items:center">';
-  html += '<span style="font-size:15px;font-weight:600">Net Profit</span>';
-  html += '<span style="font-family:\'DM Mono\',monospace;font-size:22px;font-weight:600;color:' + (net>=0?'var(--green)':'var(--red)') + '">' + fmt(net) + '</span></div>';
-  html += '</div>';
-  document.getElementById('rep').innerHTML = html;
-}
-function showTB() {
-  var rows = DB.accounts.map(function(a){
-    var dr = 0, cr = 0;
-    var bal = a.balance || 0;
-    if (a.type==='Asset'||a.type==='Expense') { if(bal>=0) dr=bal; else cr=-bal; }
-    else { if(bal>=0) cr=bal; else dr=-bal; }
-    return { name:a.name, type:a.type, dr:dr, cr:cr };
-  }).filter(function(r){ return r.dr>0||r.cr>0; });
-  var tDr = rows.reduce(function(s,r){ return s+r.dr; }, 0);
-  var tCr = rows.reduce(function(s,r){ return s+r.cr; }, 0);
-  var html = '<div class="tbl-wrap"><div class="tbl-head"><span class="tbl-title">Trial Balance &middot; FY ' + esc(DB.settings.financialYear) + '</span></div>';
-  html += '<table><thead><tr><th>Account</th><th>Type</th><th style="text-align:right">Debit (\u20B9)</th><th style="text-align:right">Credit (\u20B9)</th></tr></thead><tbody>';
-  rows.forEach(function(r){
-    html += '<tr><td>' + esc(r.name) + '</td><td style="color:var(--text2)">' + r.type + '</td>';
-    html += '<td class="mono" style="text-align:right">' + (r.dr>0?fmt(r.dr):'—') + '</td>';
-    html += '<td class="mono" style="text-align:right">' + (r.cr>0?fmt(r.cr):'—') + '</td></tr>';
-  });
-  html += '</tbody><tfoot><tr style="background:var(--bg3)">';
-  html += '<td colspan="2" style="padding:10px 14px;font-weight:600">Total</td>';
-  html += '<td class="mono" style="text-align:right;padding:10px 14px;font-weight:600;color:var(--accent)">' + fmt(tDr) + '</td>';
-  html += '<td class="mono" style="text-align:right;padding:10px 14px;font-weight:600;color:var(--accent)">' + fmt(tCr) + '</td>';
-  html += '</tr></tfoot></table></div>';
-  document.getElementById('rep').innerHTML = html;
-}
-function showBS() {
-  var assets = DB.accounts.filter(function(a){ return a.type==='Asset'; });
-  var liab = DB.accounts.filter(function(a){ return a.type==='Liability'; });
-  var equity = DB.accounts.filter(function(a){ return a.type==='Equity'; });
-  var tA = assets.reduce(function(s,a){ return s+(a.balance||0); }, 0);
-  var tL = liab.reduce(function(s,a){ return s+(a.balance||0); }, 0);
-  var tE = equity.reduce(function(s,a){ return s+(a.balance||0); }, 0);
-  var retained = DB.salesInvoices.reduce(function(s,i){ return s+(i.total||0); }, 0) - DB.purchaseBills.reduce(function(s,i){ return s+(i.total||0); }, 0);
-
-  function accRows(arr) {
-    return arr.map(function(a){ return '<div class="rrow"><span>' + esc(a.name) + '</span><span style="font-family:\'DM Mono\',monospace">' + fmt(a.balance||0) + '</span></div>'; }).join('');
-  }
-  var html = '<div class="grid2">';
-  html += '<div class="card"><div class="rsec">Assets</div>' + accRows(assets);
-  html += '<div class="rtot"><span>Total Assets</span><span style="font-family:\'DM Mono\',monospace">' + fmt(tA) + '</span></div></div>';
-
-  html += '<div class="card"><div class="rsec">Liabilities</div>' + accRows(liab);
-  html += '<div class="rtot"><span>Total Liabilities</span><span style="font-family:\'DM Mono\',monospace">' + fmt(tL) + '</span></div>';
-  html += '<div class="rsec" style="margin-top:16px">Equity</div>' + accRows(equity);
-  html += '<div class="rrow rindent"><span>Retained Earnings</span><span style="font-family:\'DM Mono\',monospace">' + fmt(retained) + '</span></div>';
-  html += '<div class="rtot"><span>Total Equity</span><span style="font-family:\'DM Mono\',monospace">' + fmt(tE+retained) + '</span></div></div>';
-  html += '</div>';
-  document.getElementById('rep').innerHTML = html;
-}
-function showStock() {
-  var totalVal = DB.items.reduce(function(s,i){ return s+i.qty*(i.costPrice||0); }, 0);
-  var html = '<div class="tbl-wrap"><div class="tbl-head"><span class="tbl-title">Stock Summary</span></div>';
-  if (DB.items.length) {
-    html += '<table><thead><tr><th>Item</th><th>Category</th><th>Unit</th><th style="text-align:right">Qty</th><th style="text-align:right">Cost Price</th><th style="text-align:right">Value</th></tr></thead><tbody>';
-    DB.items.forEach(function(i){
-      var low = (i.reorderLevel||0)>0 && i.qty<=i.reorderLevel;
-      html += '<tr><td><strong>' + esc(i.name) + '</strong>' + (i.code?' <span class="mono" style="color:var(--text3)">'+esc(i.code)+'</span>':'') + '</td>';
-      html += '<td>' + esc(i.category||'—') + '</td><td>' + esc(i.unit) + '</td>';
-      html += '<td class="mono" style="text-align:right' + (low?';color:var(--red)':'') + '">' + i.qty + '</td>';
-      html += '<td class="mono" style="text-align:right">' + fmt(i.costPrice||0) + '</td>';
-      html += '<td class="mono" style="text-align:right;font-weight:500">' + fmt(i.qty*(i.costPrice||0)) + '</td></tr>';
-    });
-    html += '</tbody><tfoot><tr style="background:var(--bg3)"><td colspan="5" style="padding:10px 14px;font-weight:600">Total Inventory Value</td>';
-    html += '<td class="mono" style="text-align:right;padding:10px 14px;font-weight:600;color:var(--accent)">' + fmt(totalVal) + '</td></tr></tfoot></table>';
-  } else { html += emptyState('ti-package', 'No items in inventory'); }
-  html += '</div>';
-  document.getElementById('rep').innerHTML = html;
-}
-
-function showOutstanding() {
-  document.getElementById('rep').innerHTML =
-    '<div style="display:flex;align-items:center;gap:10px;margin-bottom:16px">' +
-    '<input id="out-search" placeholder="Search party..." style="width:220px;padding:7px 10px;font-size:12px" oninput="drawOutstanding()">' +
-    '<select id="out-sort" style="padding:7px 10px;font-size:12px;width:170px" onchange="drawOutstanding()">' +
-    '<option value="amount-desc">Highest Amount First</option>' +
-    '<option value="amount-asc">Lowest Amount First</option>' +
-    '<option value="name">Party Name (A-Z)</option>' +
-    '</select></div>' +
-    '<div id="out-body"></div>';
-  drawOutstanding();
-}
-function computePartyBalance(party) {
-  // Convention matches the Party Ledger:
-  // Sales Invoice = Debit (they owe you) → positive
-  // Purchase Bill = Credit (you owe them) → negative
-  // Payment received = Credit (reduces what they owe you) → negative
-  // Payment made = Debit (reduces what you owe them) → positive
-  var bal = 0;
-  DB.salesInvoices.forEach(function(i){ if (sameText(i.party, party.name)) bal += (i.total||0); });
-  DB.purchaseBills.forEach(function(i){ if (sameText(i.party, party.name)) bal -= (i.total||0); });
-  (DB.payments||[]).forEach(function(p){
-    if (sameText(p.party, party.name)) {
-      if (p.type === 'paid') bal += (p.amount||0); // payment made reduces your liability
-      else bal -= (p.amount||0); // payment received reduces their liability
-    }
-  });
-  return bal;
-}
-function oldestUnpaidDate(party) {
-  // For context: the earliest dated Sales Invoice or Purchase Bill still marked Unpaid
-  var dates = [];
-  DB.salesInvoices.forEach(function(i){ if (sameText(i.party, party.name) && i.status==='Unpaid') dates.push(i.date); });
-  DB.purchaseBills.forEach(function(i){ if (sameText(i.party, party.name) && i.status==='Unpaid') dates.push(i.date); });
-  if (!dates.length) return null;
-  return dates.sort()[0];
-}
-function drawOutstanding() {
-  var q = ((document.getElementById('out-search')||{}).value||'').toLowerCase();
-  var sort = (document.getElementById('out-sort')||{}).value || 'amount-desc';
-
-  var rows = DB.parties.map(function(p){
-    var bal = computePartyBalance(p);
-    return { party: p, bal: bal, oldest: oldestUnpaidDate(p) };
-  }).filter(function(r){ return Math.abs(r.bal) > 0.01; }); // hide fully settled parties
-
-  if (q) rows = rows.filter(function(r){ return r.party.name.toLowerCase().indexOf(q) >= 0; });
-
-  if (sort === 'amount-desc') rows.sort(function(a,b){ return Math.abs(b.bal) - Math.abs(a.bal); });
-  else if (sort === 'amount-asc') rows.sort(function(a,b){ return Math.abs(a.bal) - Math.abs(b.bal); });
-  else rows.sort(function(a,b){ return a.party.name.localeCompare(b.party.name); });
-
-  // Classification: a Supplier with outstanding balance means YOU owe them (Payable).
-  // A Customer with outstanding balance means THEY owe you (Receivable).
-  // "Both" type parties: positive net = they owe you more overall (Receivable side),
-  // negative net is rare since sales/purchases both add the same direction here —
-  // for a "Both" party we fall back to whichever they have more of.
-  function isPayable(r) {
-    if (r.party.type === 'Supplier') return true;
-    if (r.party.type === 'Customer') return false;
-    // type === 'Both': compare actual purchase vs sales volume to decide intent
-    var totalPurch = DB.purchaseBills.filter(function(i){ return sameText(i.party, r.party.name); }).reduce(function(s,i){ return s+(i.total||0); }, 0);
-    var totalSales = DB.salesInvoices.filter(function(i){ return sameText(i.party, r.party.name); }).reduce(function(s,i){ return s+(i.total||0); }, 0);
-    return totalPurch > totalSales;
-  }
-
-  var receivables = rows.filter(function(r){ return !isPayable(r); }); // customers who owe YOU
-  var payables = rows.filter(function(r){ return isPayable(r); });    // suppliers YOU owe
-
-  var totalReceivable = receivables.reduce(function(s,r){ return s+r.bal; }, 0);
-  var totalPayable = payables.reduce(function(s,r){ return s+Math.abs(r.bal); }, 0);
-
-  var html = '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:20px">';
-  html += statCard('Total Receivable', fmt(totalReceivable), receivables.length+' parties owe you', 'bg');
-  html += statCard('Total Payable', fmt(totalPayable), payables.length+' parties you owe', 'br');
-  html += statCard('Net Position', fmt(totalReceivable - totalPayable), (totalReceivable-totalPayable)>=0?'Net positive':'Net negative', (totalReceivable-totalPayable)>=0?'bg':'br');
-  html += '</div>';
-
-  function outstandingTable(title, list, icon) {
-    var t = '<div class="tbl-wrap" style="margin-bottom:16px"><div class="tbl-head"><span class="tbl-title">' + title + ' (' + list.length + ')</span></div>';
-    if (list.length) {
-      t += '<table><thead><tr><th>Party</th><th>Type</th><th>Oldest Unpaid</th><th style="text-align:right">Amount</th><th></th></tr></thead><tbody>';
-      list.forEach(function(r){
-        var ageNote = r.oldest ? fmtDateDMY(r.oldest) : '—';
-        t += '<tr><td><strong>' + esc(r.party.name) + '</strong></td>';
-        t += '<td><span class="pill ' + (r.party.type==='Customer'?'bb':r.party.type==='Supplier'?'ba':'bp') + '" style="font-size:10px">' + esc(r.party.type) + '</span></td>';
-        t += '<td>' + ageNote + '</td>';
-        t += '<td class="mono" style="text-align:right;font-weight:600">' + fmt(Math.abs(r.bal)) + '</td>';
-        t += '<td><button class="btn btn-ghost btn-sm" onclick="goToPartyLedger(&quot;' + r.party.id + '&quot;)"><i class="ti ti-eye"></i></button></td></tr>';
-      });
-      t += '</tbody></table>';
-    } else {
-      t += emptyState(icon, 'Nothing outstanding here');
-    }
-    t += '</div>';
-    return t;
-  }
-
-  html += outstandingTable('Receivables — They Owe You', receivables, 'ti-circle-arrow-down');
-  html += outstandingTable('Payables — You Owe Them', payables, 'ti-circle-arrow-up');
-
-  document.getElementById('out-body').innerHTML = html;
-}
-function goToPartyLedger(partyId) {
-  var tabs = document.querySelectorAll('.tab');
-  var ledgerTab = null;
-  tabs.forEach(function(t){ if (t.textContent.indexOf('Party Ledger') >= 0) ledgerTab = t; });
-  if (ledgerTab) switchTab(ledgerTab, 'ledger');
-  setTimeout(function(){
-    var sel = document.getElementById('ledger-sel');
-    if (sel) { sel.value = partyId; showLedgerDetail(); }
-  }, 50);
-}
-
-// ============================================================
-// REPORTS — FY-aware
-// ============================================================
-function fyPickerHTML(id, onChange) {
-  // Collect all FYs from invoices + journal entries
-  var all = DB.salesInvoices.concat(DB.purchaseBills);
-  var set = {}; all.forEach(function(i){ var f=fyOfDate(i.date); if(f) set[f]=1; });
-  DB.journalEntries.forEach(function(j){ var f=fyOfDate(j.date); if(f) set[f]=1; });
-  var fys = Object.keys(set).sort().reverse();
-  var cur = currentFY(); if (fys.indexOf(cur)<0) fys.unshift(cur);
-  return '<div style="display:flex;align-items:center;gap:10px;margin-bottom:20px">' +
-    '<label style="font-size:12px;color:var(--text2);font-weight:500">Financial Year</label>' +
-    '<select id="'+id+'" style="padding:7px 14px;font-size:13px;border-radius:var(--radius2);background:var(--bg2);border:1px solid var(--border2);color:var(--text)" onchange="'+onChange+'">' +
-    fys.map(function(f){ return '<option value="'+f+'"'+(f===cur?' selected':'')+'>FY '+f+'</option>'; }).join('') +
-    '</select></div>';
-}
-function getRepFY(id) { return (document.getElementById(id)||{}).value || currentFY(); }
-
-function showPL() {
   document.getElementById('rep').innerHTML = fyPickerHTML('pl-fy', 'drawPL()') + '<div id="pl-body"></div>';
   drawPL();
 }
@@ -2831,8 +3031,24 @@ function drawPL() {
   var purch = filterFY(DB.purchaseBills, fy);
   var tSales = sales.reduce(function(s,i){ return s+(i.total||0); },0);
   var tPurch = purch.reduce(function(s,i){ return s+(i.total||0); },0);
-  var otherIncome = DB.accounts.filter(function(a){ return a.type==='Income'&&a.name!=='Sales Revenue'; }).reduce(function(s,a){ return s+(a.balance||0); },0);
-  var opex = DB.accounts.filter(function(a){ return a.type==='Expense'&&a.name!=='Purchase'; }).reduce(function(s,a){ return s+(a.balance||0); },0);
+  // Compute income/expense from JEs filtered to this FY so prior years don't bleed in
+  var fyJELines = []; // {account, debit, credit}
+  filterFY(DB.journalEntries||[], fy).forEach(function(je){
+    (je.lines||[]).forEach(function(l){ fyJELines.push(l); });
+  });
+  function jeSum(type, excludeName) {
+    var total = 0;
+    fyJELines.forEach(function(l){
+      var acc = (DB.accounts||[]).find(function(a){ return a.id===l.account || sameText(a.name, l.account); });
+      if (!acc || acc.type !== type) return;
+      if (excludeName && sameText(acc.name, excludeName)) return;
+      var isDebitNormal = (acc.type==='Asset'||acc.type==='Expense');
+      total += isDebitNormal ? (l.debit||0) - (l.credit||0) : (l.credit||0) - (l.debit||0);
+    });
+    return total;
+  }
+  var otherIncome = jeSum('Income', 'Sales Revenue');
+  var opex = jeSum('Expense', 'Purchase');
   var gross = tSales - tPurch;
   var net = gross + otherIncome - opex;
 
@@ -2848,17 +3064,26 @@ function drawPL() {
   html += '<div style="font-size:12px;color:var(--text3);margin-top:2px">Profit &amp; Loss &middot; FY '+esc(fy)+'</div></div>';
   html += '<div class="rsec">Revenue</div>';
   html += '<div class="rrow"><span>Sales Revenue</span><span style="font-family:monospace">'+fmt(tSales)+'</span></div>';
-  DB.accounts.filter(function(a){ return a.type==='Income'&&a.name!=='Sales Revenue'&&(a.balance||0)>0; }).forEach(function(a){
-    html += '<div class="rrow rindent"><span>'+esc(a.name)+'</span><span style="font-family:monospace">'+fmt(a.balance)+'</span></div>';
+  // Build per-account FY totals for row display
+  var fyAccBal = {};
+  fyJELines.forEach(function(l){
+    var acc = (DB.accounts||[]).find(function(a){ return a.id===l.account || sameText(a.name, l.account); });
+    if (!acc) return;
+    var isDebitNormal = (acc.type==='Asset'||acc.type==='Expense');
+    var delta = isDebitNormal ? (l.debit||0) - (l.credit||0) : (l.credit||0) - (l.debit||0);
+    fyAccBal[acc.name] = (fyAccBal[acc.name]||0) + delta;
+  });
+  DB.accounts.filter(function(a){ return a.type==='Income'&&a.name!=='Sales Revenue'&&Math.abs(fyAccBal[a.name]||0)>0.01; }).forEach(function(a){
+    html += '<div class="rrow rindent"><span>'+esc(a.name)+'</span><span style="font-family:monospace">'+fmt(fyAccBal[a.name]||0)+'</span></div>';
   });
   html += '<div class="rtot"><span>Total Revenue</span><span style="color:var(--green);font-family:monospace">'+fmt(tSales+otherIncome)+'</span></div>';
   html += '<div class="rsec" style="margin-top:16px">Cost of Goods Sold</div>';
   html += '<div class="rrow"><span>Purchases</span><span style="font-family:monospace">'+fmt(tPurch)+'</span></div>';
   html += '<div class="rtot"><span>Gross Profit</span><span style="color:'+(gross>=0?'var(--green)':'var(--red)')+';font-family:monospace">'+fmt(gross)+'</span></div>';
-  if (opex>0) {
+  if (Math.abs(opex)>0.01) { // net-negative (e.g. refunds) still affects Net Profit, so show it
     html += '<div class="rsec" style="margin-top:16px">Operating Expenses</div>';
-    DB.accounts.filter(function(a){ return a.type==='Expense'&&a.name!=='Purchase'&&(a.balance||0)>0; }).forEach(function(a){
-      html += '<div class="rrow rindent"><span>'+esc(a.name)+'</span><span style="font-family:monospace">'+fmt(a.balance)+'</span></div>';
+    DB.accounts.filter(function(a){ return a.type==='Expense'&&a.name!=='Purchase'&&Math.abs(fyAccBal[a.name]||0)>0.01; }).forEach(function(a){
+      html += '<div class="rrow rindent"><span>'+esc(a.name)+'</span><span style="font-family:monospace">'+fmt(fyAccBal[a.name]||0)+'</span></div>';
     });
     html += '<div class="rtot"><span>Total Expenses</span><span style="color:var(--red);font-family:monospace">'+fmt(opex)+'</span></div>';
   }
@@ -2896,15 +3121,69 @@ function showTB() {
 }
 function drawTB() {
   var fy = getRepFY('tb-fy');
-  var rows = DB.accounts.map(function(a){
-    var dr=0,cr=0,bal=a.balance||0;
+  var limitDate = fyEndDate(fy);
+  var tbBal = {};
+  function tbAdd(name, amount) { tbBal[name] = (tbBal[name]||0) + amount; }
+
+  // 1. AR/AP from party balances (mirrors rebuildLedgersAndStock exactly)
+  var asOfPartyBal = {};
+  var openNet = 0;
+  DB.parties.forEach(function(p){
+    asOfPartyBal[_pkey(p.name)] =p.openingBalance || 0;
+    openNet += (p.openingBalance || 0);
+  });
+  upToFY(DB.salesInvoices, fy).forEach(function(i){
+    tbAdd('Sales Revenue', i.total||0);
+    asOfPartyBal[_pkey(i.party)] = (asOfPartyBal[_pkey(i.party)]||0) + (i.total||0);
+  });
+  upToFY(DB.purchaseBills, fy).forEach(function(i){
+    tbAdd('Purchase', i.total||0);
+    asOfPartyBal[_pkey(i.party)] = (asOfPartyBal[_pkey(i.party)]||0) - (i.total||0);
+  });
+  upToFY(DB.payments||[], fy).forEach(function(p){
+    var amt = p.amount||0; var cashAcc = p.mode==='Cash' ? 'Cash' : 'Bank';
+    if (p.type==='received') { tbAdd(cashAcc, amt); asOfPartyBal[_pkey(p.party)] = (asOfPartyBal[_pkey(p.party)]||0) - amt; }
+    else                     { tbAdd(cashAcc, -amt); asOfPartyBal[_pkey(p.party)] = (asOfPartyBal[_pkey(p.party)]||0) + amt; }
+  });
+  var calcRec = 0, calcPay = 0;
+  Object.keys(asOfPartyBal).forEach(function(k){
+    if (asOfPartyBal[k] > 0) calcRec += asOfPartyBal[k];
+    else calcPay += Math.abs(asOfPartyBal[k]);
+  });
+  tbAdd('Accounts Receivable', calcRec);
+  tbAdd('Accounts Payable', calcPay);
+
+  // 2. Journal entries up to end of selected FY
+  upToFY(DB.journalEntries||[], fy).forEach(function(je){
+    (je.lines||[]).forEach(function(l){
+      var acc = (DB.accounts||[]).find(function(a){ return a.id===l.account || sameText(a.name, l.account); });
+      if (!acc) return;
+      var isDebitNormal = (acc.type==='Asset'||acc.type==='Expense');
+      tbAdd(acc.name, isDebitNormal ? (l.debit||0)-(l.credit||0) : (l.credit||0)-(l.debit||0));
+    });
+  });
+
+  // 3. Account opening balances — exclude only AR/AP (their values come from the party loop above)
+  // Cash, Bank, Sales Revenue, Purchase are now included so user-set opening positions appear.
+  var sysNames = {'Accounts Receivable':1,'Accounts Payable':1};
+  (DB.accounts||[]).forEach(function(a){
+    if (a.openingBalance && !sysNames[a.name] && a.name !== 'Opening Balance Equity') {
+      tbAdd(a.name, a.openingBalance);
+      openNet += (a.type === 'Asset' || a.type === 'Expense') ? a.openingBalance : -a.openingBalance;
+    }
+  });
+  // Post the offsetting credit to Opening Balance Equity so TB always balances
+  if (Math.abs(openNet) > 0.01) tbAdd('Opening Balance Equity', openNet);
+
+  var rows = (DB.accounts||[]).map(function(a){
+    var bal = tbBal[a.name]||0; var dr=0,cr=0;
     if(a.type==='Asset'||a.type==='Expense'){if(bal>=0)dr=bal;else cr=-bal;}
     else{if(bal>=0)cr=bal;else dr=-bal;}
     return{name:a.name,type:a.type,dr:dr,cr:cr};
-  }).filter(function(r){ return r.dr>0||r.cr>0; });
+  }).filter(function(r){ return Math.abs(r.dr)>0.01||Math.abs(r.cr)>0.01; });
   var tDr=rows.reduce(function(s,r){ return s+r.dr; },0);
   var tCr=rows.reduce(function(s,r){ return s+r.cr; },0);
-  var html='<div class="tbl-wrap"><div class="tbl-head"><span class="tbl-title">Trial Balance &middot; FY '+esc(fy)+'</span></div>';
+  var html='<div class="tbl-wrap"><div class="tbl-head"><span class="tbl-title">Trial Balance (As of '+fmtDateDMY(limitDate)+')</span></div>';
   html+='<table><thead><tr><th>Account</th><th>Type</th><th style="text-align:right">Debit (₹)</th><th style="text-align:right">Credit (₹)</th></tr></thead><tbody>';
   rows.forEach(function(r){
     html+='<tr><td>'+esc(r.name)+'</td><td style="color:var(--text2)">'+r.type+'</td>';
@@ -2924,16 +3203,75 @@ function showBS() {
 }
 function drawBS() {
   var fy = getRepFY('bs-fy');
-  var assets=DB.accounts.filter(function(a){ return a.type==='Asset'; });
-  var liab=DB.accounts.filter(function(a){ return a.type==='Liability'; });
-  var equity=DB.accounts.filter(function(a){ return a.type==='Equity'; });
-  var tA=assets.reduce(function(s,a){ return s+(a.balance||0); },0);
-  var tL=liab.reduce(function(s,a){ return s+(a.balance||0); },0);
-  var tE=equity.reduce(function(s,a){ return s+(a.balance||0); },0);
-  var retained = filterFY(DB.salesInvoices,fy).reduce(function(s,i){ return s+(i.total||0); },0)
-               - filterFY(DB.purchaseBills,fy).reduce(function(s,i){ return s+(i.total||0); },0);
+
+  // Build "as of end of FY" balances — same party-first approach as drawTB
+  var bsBal = {};
+  function bsAdd(name, amount) { bsBal[name] = (bsBal[name]||0) + amount; }
+
+  // 1. AR/AP from party balances (including party openingBalance)
+  var asOfPartyBal = {};
+  var openNet = 0;
+  DB.parties.forEach(function(p){
+    asOfPartyBal[_pkey(p.name)] =p.openingBalance || 0;
+    openNet += (p.openingBalance || 0);
+  });
+  upToFY(DB.salesInvoices, fy).forEach(function(i){
+    bsAdd('Sales Revenue', i.total||0);
+    asOfPartyBal[_pkey(i.party)] = (asOfPartyBal[_pkey(i.party)]||0) + (i.total||0);
+  });
+  upToFY(DB.purchaseBills, fy).forEach(function(i){
+    bsAdd('Purchase', i.total||0);
+    asOfPartyBal[_pkey(i.party)] = (asOfPartyBal[_pkey(i.party)]||0) - (i.total||0);
+  });
+  upToFY(DB.payments||[], fy).forEach(function(p){
+    var amt = p.amount||0; var cashAcc = p.mode==='Cash' ? 'Cash' : 'Bank';
+    if (p.type==='received') { bsAdd(cashAcc, amt); asOfPartyBal[_pkey(p.party)] = (asOfPartyBal[_pkey(p.party)]||0) - amt; }
+    else                     { bsAdd(cashAcc, -amt); asOfPartyBal[_pkey(p.party)] = (asOfPartyBal[_pkey(p.party)]||0) + amt; }
+  });
+  var calcRec = 0, calcPay = 0;
+  Object.keys(asOfPartyBal).forEach(function(k){
+    if (asOfPartyBal[k] > 0) calcRec += asOfPartyBal[k];
+    else calcPay += Math.abs(asOfPartyBal[k]);
+  });
+  bsAdd('Accounts Receivable', calcRec);
+  bsAdd('Accounts Payable', calcPay);
+
+  // 2. Journal entries up to end of FY
+  upToFY(DB.journalEntries||[], fy).forEach(function(je){
+    (je.lines||[]).forEach(function(l){
+      var acc = (DB.accounts||[]).find(function(a){ return a.id===l.account || sameText(a.name, l.account); });
+      if (!acc) return;
+      var isDebitNormal = (acc.type==='Asset'||acc.type==='Expense');
+      bsAdd(acc.name, isDebitNormal ? (l.debit||0)-(l.credit||0) : (l.credit||0)-(l.debit||0));
+    });
+  });
+
+  // 3. Account opening balances — exclude only AR/AP (their values come from the party loop above)
+  // Cash, Bank, Sales Revenue, Purchase are now included so user-set opening positions appear.
+  var sysNames = {'Accounts Receivable':1,'Accounts Payable':1};
+  (DB.accounts||[]).forEach(function(a){
+    if (a.openingBalance && !sysNames[a.name] && a.name !== 'Opening Balance Equity') {
+      bsAdd(a.name, a.openingBalance);
+      openNet += (a.type === 'Asset' || a.type === 'Expense') ? a.openingBalance : -a.openingBalance;
+    }
+  });
+  // Post the offsetting credit to Opening Balance Equity so BS always balances
+  if (Math.abs(openNet) > 0.01) bsAdd('Opening Balance Equity', openNet);
+
+  var assets = DB.accounts.filter(function(a){ return a.type==='Asset' && Math.abs(bsBal[a.name]||0)>0.01; });
+  var liab   = DB.accounts.filter(function(a){ return a.type==='Liability' && Math.abs(bsBal[a.name]||0)>0.01; });
+  var equity = DB.accounts.filter(function(a){ return a.type==='Equity' && Math.abs(bsBal[a.name]||0)>0.01; });
+  var tA = assets.reduce(function(s,a){ return s+(bsBal[a.name]||0); },0);
+  var tL = liab.reduce(function(s,a){ return s+(bsBal[a.name]||0); },0);
+  var tE = equity.reduce(function(s,a){ return s+(bsBal[a.name]||0); },0);
+
+  // Retained earnings = total revenue minus total expenses from bsBal
+  var rRev = DB.accounts.filter(function(a){ return a.type==='Income'; }).reduce(function(s,a){ return s+(bsBal[a.name]||0); },0);
+  var rExp = DB.accounts.filter(function(a){ return a.type==='Expense'; }).reduce(function(s,a){ return s+(bsBal[a.name]||0); },0);
+  var retained = rRev - rExp;
+
   function accRows(arr){
-    return arr.map(function(a){ return '<div class="rrow"><span>'+esc(a.name)+'</span><span style="font-family:monospace">'+fmt(a.balance||0)+'</span></div>'; }).join('');
+    return arr.map(function(a){ return '<div class="rrow"><span>'+esc(a.name)+'</span><span style="font-family:monospace">'+fmt(bsBal[a.name]||0)+'</span></div>'; }).join('');
   }
   var html='<div class="grid2">';
   html+='<div class="card"><div class="rsec">Assets</div>'+accRows(assets);
@@ -2941,10 +3279,71 @@ function drawBS() {
   html+='<div class="card"><div class="rsec">Liabilities</div>'+accRows(liab);
   html+='<div class="rtot"><span>Total Liabilities</span><span style="font-family:monospace">'+fmt(tL)+'</span></div>';
   html+='<div class="rsec" style="margin-top:16px">Equity</div>'+accRows(equity);
-  html+='<div class="rrow rindent"><span>Retained Earnings (FY '+esc(fy)+')</span><span style="font-family:monospace">'+fmt(retained)+'</span></div>';
+  html+='<div class="rrow rindent"><span>Retained Earnings (As of '+esc(fy)+')</span><span style="font-family:monospace">'+fmt(retained)+'</span></div>';
   html+='<div class="rtot"><span>Total Equity</span><span style="font-family:monospace">'+fmt(tE+retained)+'</span></div></div>';
   html+='</div>';
   document.getElementById('bs-body').innerHTML = html;
+}
+
+function showStock() {
+  document.getElementById('rep').innerHTML = '<div id="stock-body"></div>';
+  var items = (DB.items||[]).slice().sort(function(a,b){ return (a.name||'').localeCompare(b.name||''); });
+  if (!items.length) { document.getElementById('stock-body').innerHTML = emptyState('ti-package','No items'); return; }
+  var html = '<div class="tbl-wrap">' +
+    '<div class="tbl-head"><span class="tbl-title">Stock Summary</span></div>' +
+    '<table><thead><tr><th>Item</th><th>Category</th><th>Unit</th><th style="text-align:right">Qty</th><th style="text-align:right">WAC (₹)</th><th style="text-align:right">Value (₹)</th><th style="text-align:right">Reorder</th></tr></thead><tbody>';
+  var totalVal = 0;
+  items.forEach(function(it){
+    var val = (it.qty||0) * (it.costPrice||0);
+    totalVal += val;
+    var low = (it.reorderLevel||0) > 0 && (it.qty||0) <= (it.reorderLevel||0);
+    html += '<tr' + (low ? ' style="background:rgba(255,80,80,.06)"' : '') + '>' +
+      '<td>' + esc(it.name) + (it.code ? ' <span style="color:var(--text3);font-size:11px">['+esc(it.code)+']</span>' : '') + '</td>' +
+      '<td style="color:var(--text2)">' + esc(it.category||'—') + '</td>' +
+      '<td style="color:var(--text2)">' + esc(it.unit||'Nos') + '</td>' +
+      '<td class="mono" style="text-align:right;' + ((it.qty||0)<0?'color:#f87171':'') + '">' + (it.qty||0) + '</td>' +
+      '<td class="mono" style="text-align:right">' + fmt(it.costPrice||0) + '</td>' +
+      '<td class="mono" style="text-align:right">' + fmt(val) + '</td>' +
+      '<td class="mono" style="text-align:right;color:' + (low?'#f87171':'var(--text3)') + '">' + (it.reorderLevel||'—') + '</td>' +
+      '</tr>';
+  });
+  html += '</tbody><tfoot><tr style="font-weight:600">' +
+    '<td colspan="5" style="padding:10px 14px">Total Stock Value</td>' +
+    '<td class="mono" style="text-align:right;padding:10px 14px;color:var(--accent)">' + fmt(totalVal) + '</td>' +
+    '<td></td></tr></tfoot></table></div>';
+  document.getElementById('stock-body').innerHTML = html;
+}
+
+function showOutstanding() {
+  document.getElementById('rep').innerHTML = '<div id="out-body"></div>';
+  var rows = [];
+  DB.parties.forEach(function(p){
+    var bal = p.balance || 0;
+    if (Math.abs(bal) < 0.01) return;
+    rows.push({ name: p.name, type: p.type, bal: bal });
+  });
+  rows.sort(function(a,b){ return Math.abs(b.bal)-Math.abs(a.bal); });
+  if (!rows.length) { document.getElementById('out-body').innerHTML = '<p style="padding:24px;color:var(--text3)">No outstanding balances.</p>'; return; }
+  var html = '<div class="tbl-wrap">' +
+    '<div class="tbl-head"><span class="tbl-title">Outstanding Balances</span></div>' +
+    '<table><thead><tr><th>Party</th><th>Type</th><th style="text-align:right">Balance (₹)</th><th>Status</th></tr></thead><tbody>';
+  var totRec = 0, totPay = 0;
+  rows.forEach(function(r){
+    var isRec = r.bal > 0;
+    if (isRec) totRec += r.bal; else totPay += Math.abs(r.bal);
+    html += '<tr>' +
+      '<td>' + esc(r.name) + '</td>' +
+      '<td style="color:var(--text2)">' + esc(r.type||'—') + '</td>' +
+      '<td class="mono" style="text-align:right;color:' + (isRec?'#4ade80':'#f87171') + '">' + fmt(Math.abs(r.bal)) + '</td>' +
+      '<td style="font-size:12px;color:' + (isRec?'#4ade80':'#f87171') + '">' + (isRec?'Receivable':'Payable') + '</td>' +
+      '</tr>';
+  });
+  html += '</tbody><tfoot><tr style="font-weight:600">' +
+    '<td colspan="2" style="padding:10px 14px">Total Receivable / Payable</td>' +
+    '<td class="mono" style="text-align:right;padding:10px 14px;color:#4ade80">' + fmt(totRec) + '</td>' +
+    '<td class="mono" style="padding:10px 14px;color:#f87171">Payable: ' + fmt(totPay) + '</td>' +
+    '</tr></tfoot></table></div>';
+  document.getElementById('out-body').innerHTML = html;
 }
 
 function showLedger() {
@@ -2978,7 +3377,7 @@ function toggleLedgerMode() {
     // default range: last 12 months
     var to = today();
     var fromDate = new Date(); fromDate.setFullYear(fromDate.getFullYear()-1);
-    document.getElementById('ledger-from').value = fromDate.toISOString().split('T')[0];
+    document.getElementById('ledger-from').value = _localISO(fromDate);
     document.getElementById('ledger-to').value = to;
   }
   showLedgerDetail();
@@ -3043,11 +3442,11 @@ function showLedgerDetail() {
   txns.sort(function(a,b){ return a.date.localeCompare(b.date); });
 
   // Opening balance = sum of every txn (all-time) strictly BEFORE periodStart
-  var openingBal = 0;
+  var openingBal = party.openingBalance || 0;
   var priorTxns = [];
   allSales.forEach(function(i){ if (i.date < periodStart) priorTxns.push({date:i.date, dr:i.total, cr:0}); });
-  allPurch.forEach(function(i){ if (i.date < periodStart) priorTxns.push({date:i.date, dr:i.total, cr:0}); });
-  allPay.forEach(function(p){ if (p.date < periodStart) priorTxns.push({date:p.date, dr:0, cr:p.amount}); });
+  allPurch.forEach(function(i){ if (i.date < periodStart) priorTxns.push({date:i.date, dr:0, cr:i.total}); });
+  allPay.forEach(function(p){ if (p.date < periodStart) { var isPaid=p.type==='paid'; priorTxns.push({date:p.date, dr:isPaid?p.amount:0, cr:isPaid?0:p.amount}); } });
   priorTxns.sort(function(a,b){ return a.date.localeCompare(b.date); });
   priorTxns.forEach(function(t){ openingBal += t.dr - t.cr; });
 
@@ -3097,7 +3496,7 @@ function showLedgerDetail() {
     '<td colspan="3" style="padding:10px 14px;font-weight:600">Total ('+esc(periodLabel)+')</td>'+
     '<td class="mono" style="text-align:right;padding:10px 14px;font-weight:600">'+fmt(totalDebit)+'</td>'+
     '<td class="mono" style="text-align:right;padding:10px 14px;font-weight:600">'+fmt(totalCredit)+'</td>'+
-    '<td class="no-print"></td></tr>'+
+    '<td></td><td class="no-print"></td></tr>'+
     '<tr style="background:var(--bg3)">'+
     '<td colspan="5" style="padding:10px 14px;font-weight:600">Closing Balance - '+esc(periodLabel)+'</td>'+
     '<td class="mono" style="text-align:right;padding:10px 14px;font-weight:600;color:var(--accent)">'+fmtBal(bal)+'</td><td class="no-print"></td>'+
@@ -3169,27 +3568,32 @@ function saveEditPayment(id) {
   var newAmount = parseFloat(document.getElementById('pay-amount').value)||0;
   if (!newAmount) { toast('Enter a valid amount', 'error'); return; }
   var party = DB.parties.find(function(x){ return x.name===p.party; });
-  // Reverse OLD effect, then apply NEW effect — both happen together, only after validation passes
-  if (party) party.balance = p.type==='received' ? (party.balance||0)+p.amount : (party.balance||0)-p.amount;
   p.date = document.getElementById('pay-date').value;
   p.type = document.getElementById('pay-type').value;
   p.amount = newAmount;
   p.mode = document.getElementById('pay-mode').value;
   p.ref = document.getElementById('pay-ref').value;
   p.lastModified = Date.now();
-  if (party) party.balance = p.type==='received' ? (party.balance||0)-p.amount : (party.balance||0)+p.amount;
+  rebuildLedgersAndStock();
   saveDB(); closeModal(); toast('Payment updated');
-  showLedgerDetail();
+  if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else _refreshCurrentPage();
 }
 function deletePayment(id) {
   if (!confirm('Delete this payment? The party balance will be reversed.')) return;
   var p = (DB.payments||[]).find(function(x){ return x.id===id; });
   if (!p) return;
-  var party = DB.parties.find(function(x){ return x.name===p.party; });
-  if (party) party.balance = p.type==='received' ? (party.balance||0)+p.amount : (party.balance||0)-p.amount;
+  // If this payment was auto-generated from an invoice, revert that invoice to Unpaid
+  if (p.linkedInvId) {
+    var inv = DB.salesInvoices.concat(DB.purchaseBills).find(function(x){ return x.id === p.linkedInvId; });
+    if (inv) { inv.status = 'Unpaid'; inv.payMode = 'Credit'; inv.lastModified = Date.now(); }
+  }
   DB.payments = (DB.payments||[]).filter(function(x){ return x.id!==id; });
+  markDeleted(id);
+  rebuildLedgersAndStock();
   saveDB(); toast('Payment deleted');
-  showLedgerDetail();
+  if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else _refreshCurrentPage();
 }
 
 function openLedgerPI() {
@@ -3258,9 +3662,10 @@ function savePayment(partyId) {
     ref: document.getElementById('pay-ref').value,
     lastModified: Date.now()
   });
-  party.balance = type==='received' ? (party.balance||0)-amount : (party.balance||0)+amount;
+  rebuildLedgersAndStock();
   saveDB(); closeModal(); toast('Payment recorded');
-  showLedgerDetail();
+  if (document.getElementById('ledger-detail')) showLedgerDetail();
+  else _refreshCurrentPage();
 }
 
 
@@ -3275,6 +3680,7 @@ function renderMobile_sales() {
     '<div style="display:flex;align-items:center;gap:8px;margin-bottom:14px;flex-wrap:wrap">' +
     fySelector('mob-sales-fy', DB.salesInvoices, 'drawMobileSales()') +
     '<input id="mob-sales-search" placeholder="Search..." style="flex:1;min-width:100px;padding:7px 10px;font-size:12px" oninput="drawMobileSales()">' +
+    '<button class="btn btn-ghost btn-sm" onclick="mobileExportSalesPrompt()" title="Export Invoice"><i class="ti ti-download"></i></button>' +
     '</div><div id="mob-sales-body"></div>';
   document.getElementById('content').innerHTML = html;
   drawMobileSales();
@@ -3283,7 +3689,7 @@ function drawMobileSales() {
   var fy = (document.getElementById('mob-sales-fy')||{}).value || currentFY();
   var q = ((document.getElementById('mob-sales-search')||{}).value||'').toLowerCase();
   var all = filterFY(DB.salesInvoices, fy).filter(function(i){
-    return !q || (i.number||'').toLowerCase().indexOf(q)>=0 || (i.party||'').toLowerCase().indexOf(q)>=0;
+    return !i._seriesMarker && (!q || (i.number||'').toLowerCase().indexOf(q)>=0 || (i.party||'').toLowerCase().indexOf(q)>=0);
   }).slice().reverse();
   var html = '<div class="tbl-wrap"><div class="tbl-head"><span class="tbl-title">Sales — FY '+esc(fy)+' ('+all.length+')</span></div>';
   if (all.length) {
@@ -3312,7 +3718,7 @@ function drawMobilePurchases() {
   var fy = (document.getElementById('mob-purch-fy')||{}).value || currentFY();
   var q = ((document.getElementById('mob-purch-search')||{}).value||'').toLowerCase();
   var all = filterFY(DB.purchaseBills, fy).filter(function(i){
-    return !q || (i.number||'').toLowerCase().indexOf(q)>=0 || (i.party||'').toLowerCase().indexOf(q)>=0;
+    return !i._seriesMarker && (!q || (i.number||'').toLowerCase().indexOf(q)>=0 || (i.party||'').toLowerCase().indexOf(q)>=0);
   }).slice().reverse();
   var html = '<div class="tbl-wrap"><div class="tbl-head"><span class="tbl-title">Purchases — FY '+esc(fy)+' ('+all.length+')</span></div>';
   if (all.length) {
@@ -3329,8 +3735,10 @@ function drawMobilePurchases() {
 }
 
 function renderMobile_dashboard() {
-  var totalSales = DB.salesInvoices.reduce(function(s,i){ return s+(i.total||0); },0);
-  var totalPurch = DB.purchaseBills.reduce(function(s,i){ return s+(i.total||0); },0);
+  var _realInv = DB.salesInvoices.filter(function(x){ return !x._seriesMarker; });
+  var _realPur = DB.purchaseBills.filter(function(x){ return !x._seriesMarker; });
+  var totalSales = _realInv.reduce(function(s,i){ return s+(i.total||0); },0);
+  var totalPurch = _realPur.reduce(function(s,i){ return s+(i.total||0); },0);
   var openPI = (DB.proformaInvoices||[]).filter(function(p){ return p.status==='Open'; }).length;
   var dataSize = dataSizeKB();
 
@@ -3343,7 +3751,7 @@ function renderMobile_dashboard() {
   html += '<div class="card" onclick="mobileGo(\'sales\')" style="cursor:pointer">' +
     '<div class="card-label">Total Sales</div>' +
     '<div class="card-value">' + fmt(totalSales) + '</div>' +
-    '<span class="badge bb">' + DB.salesInvoices.length + ' invoices</span></div>';
+    '<span class="badge bb">' + _realInv.length + ' invoices</span></div>';
   html += '<div class="card" onclick="mobileGo(\'proforma\')" style="cursor:pointer">' +
     '<div class="card-label">Open Proformas</div>' +
     '<div class="card-value">' + openPI + '</div>' +
@@ -3351,7 +3759,7 @@ function renderMobile_dashboard() {
   html += '<div class="card" onclick="mobileGo(\'purchases\')" style="cursor:pointer">' +
     '<div class="card-label">Total Purchases</div>' +
     '<div class="card-value">' + fmt(totalPurch) + '</div>' +
-    '<span class="badge ba">' + DB.purchaseBills.length + ' bills</span></div>';
+    '<span class="badge ba">' + _realPur.length + ' bills</span></div>';
   html += '<div class="card" onclick="mobileGo(\'inventory\')" style="cursor:pointer">' +
     '<div class="card-label">Inventory</div>' +
     '<div class="card-value">' + DB.items.length + '</div>' +
@@ -3373,14 +3781,15 @@ function _wrapMobileSavePI() {
   if (_origSavePI) return;
   _origSavePI = savePI;
   savePI = function(editId) {
-    _origSavePI(editId);
-    if (_mobileMode) {
-      // Find the PI that was just saved/edited
-      var party = (document.getElementById('pi-party')||{}).value||'';
-      var num = (document.getElementById('pi-no')||{}).value||'';
-      var pi = (DB.proformaInvoices||[]).find(function(p){ return p.number===num&&p.party===party; });
-      if (pi) { mobilePushPI(pi); setSyncStatus('PI saved & queued for sync'); }
-    }
+    // The form closes inside savePI, so read the number first.
+    var num = ((document.getElementById('pi-no')||{}).value||'').trim();
+    var saved = _origSavePI(editId);
+    // Validation failures return undefined — nothing was saved, so queue nothing.
+    if (!saved || !_mobileMode) return saved;
+    // Edit: look up by id. New PI: the number is unique (savePI rejects duplicates).
+    var pi = (DB.proformaInvoices||[]).find(function(p){ return editId ? p.id===editId : p.number===num; });
+    if (pi) { mobilePushPI(pi); setSyncStatus('PI saved & queued for sync'); }
+    return saved;
   };
 }
 
@@ -3410,7 +3819,7 @@ function renderMobile_parties() {
     DB.parties.forEach(function(p) {
       var bc = p.type === 'Customer' ? 'bb' : p.type === 'Supplier' ? 'ba' : 'bp';
       var balColor = (p.balance||0) >= 0 ? 'var(--green)' : 'var(--red)';
-      html += '<div style="background:var(--surface2);border-radius:var(--radius2);padding:14px 16px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:12px">' +
+      html += '<div style="background:var(--bg2);border-radius:var(--radius2);padding:14px 16px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:12px">' +
         '<div style="flex:1;min-width:0">' +
           '<div style="font-weight:600;font-size:14px;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">' + esc(p.name) + '</div>' +
           '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
@@ -3432,7 +3841,7 @@ function renderMobile_parties() {
 function mobileOpenLedger(partyId) {
   mobileGo('reports');
   setTimeout(function() {
-    var tabs = document.querySelectorAll('.tab-btn');
+    var tabs = document.querySelectorAll('.tab');
     tabs.forEach(function(t){ if (t.textContent.trim() === 'Party Ledger') t.click(); });
     setTimeout(function() {
       var sel = document.getElementById('ledger-sel');
@@ -3501,6 +3910,15 @@ function previewRestore(e) {
   reader.onload = function(ev) {
     try {
       var data = JSON.parse(ev.target.result);
+      // Valid JSON is not necessarily a backup: "[]" or "{}" would pass and then
+      // "Replace" would wipe the app's data with an empty/garbage object.
+      var _known = ['items','parties','accounts','salesInvoices','purchaseBills','proformaInvoices','payments','journalEntries'];
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('not an ArihantBooks backup');
+      if (!_known.some(function(k){ return Array.isArray(data[k]); })) throw new Error('no ArihantBooks data found in this file');
+      _known.forEach(function(k){ if (data[k] !== undefined && !Array.isArray(data[k])) throw new Error('"' + k + '" is not a list'); });
+      if (!data.settings || typeof data.settings !== 'object') data.settings = DB.settings; // keep the app bootable
+      if (!data.counters || typeof data.counters !== 'object') data.counters = DB.counters;
+      _known.forEach(function(k){ if (!data[k]) data[k] = []; });
       restoreData = data;
       var inv = (data.salesInvoices||[]).length;
       var pur = (data.purchaseBills||[]).length;
@@ -3526,8 +3944,20 @@ function doRestore() {
   if (mode === 'replace') {
     if (!confirm('Are you sure? All current data will be replaced.')) return;
     DB = restoreData;
+    if (!DB.tombstones) DB.tombstones = {};
   } else {
     var keys = ['items','parties','accounts','salesInvoices','purchaseBills','proformaInvoices','payments','journalEntries'];
+    // Restoring is an explicit decision to bring these records back, so a local
+    // deletion tombstone must not silently filter them out of the merge.
+    // Also stamp them newer than the tombstone: Drive may still hold the old tombstone,
+    // and it only lets a record survive if lastModified is newer than the deletion time.
+    // Only records that were actually deleted get bumped, so other restored records
+    // still lose to newer local edits as usual.
+    keys.forEach(function(k) {
+      (restoreData[k]||[]).forEach(function(r){
+        if (DB.tombstones && DB.tombstones[r.id]) { delete DB.tombstones[r.id]; r.lastModified = Date.now(); }
+      });
+    });
     keys.forEach(function(k) {
       DB[k] = mergeById(DB[k]||[], restoreData[k]||[]);
     });
@@ -3568,9 +3998,11 @@ function doRestore() {
   } catch(e){ _mobileQueue = []; }
 
   // ── Step 5: Wrap savePI for mobile queue if in mobile mode ──
-  if (_mobileMode) _wrapMobileSavePI();
+  _wrapMobileSavePI(); // always installed; the wrapper checks _mobileMode at call time, so toggleMode() works too
 
-  // ── Step 6: Try connecting to local server (desktop) or localStorage (mobile) ──
+  // ── Step 5b: Render immediately from localStorage so the page is never blank ──
+  go('dashboard');
+
   // ── Step 6: Try connecting to local server (desktop) or localStorage (mobile) ──
   fetch(SERVER + '/data', { method: 'GET' })
   .then(function(r) { return r.json(); })
